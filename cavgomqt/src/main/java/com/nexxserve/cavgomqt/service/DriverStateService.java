@@ -173,7 +173,7 @@ public class DriverStateService {
         }
     }
 
-    /** Hook for the existing users/+/location/update flow; no new client needed. */
+    /** Hook called when a vehicle location batch carries an authenticated user_id. */
     public void reportVehicleFromLocation(Long driverId, Long vehicleId) {
         if (driverId == null) return;
         DriverStateEntity state = stateRepository.findById(driverId).orElse(null);

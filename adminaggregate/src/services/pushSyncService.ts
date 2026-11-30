@@ -77,6 +77,13 @@ function finiteOrNull(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/** Internal vehicle locations use the km/h fanout contract; clamp implausible values. */
+function speedKmhOrNull(value: number | null | undefined): number | null {
+  const kmh = finiteOrNull(value);
+  if (kmh == null) return null;
+  return Math.min(Math.max(kmh, 0), 162);
+}
+
 function toCurrentLocation(location: InternalVehicleLocation | null | undefined): CurreLocation | null {
   if (!location || location.latitude == null || location.longitude == null) {
     return null;
@@ -84,7 +91,7 @@ function toCurrentLocation(location: InternalVehicleLocation | null | undefined)
   const timestamp = parseTimestamp(location.timestamp) ?? Date.now();
   return {
     location: { lat: location.latitude, lng: location.longitude },
-    speed: finiteOrNull(location.speed),
+    speed: speedKmhOrNull(location.speed),
     bearing: finiteOrNull(location.bearing),
     timestamp,
   };

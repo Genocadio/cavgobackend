@@ -19,6 +19,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClientException;
@@ -26,6 +27,7 @@ import org.springframework.web.client.RestTemplate;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -44,6 +46,10 @@ public class NavigaService {
 
     @Value("${naviga.base.url:}")
     private String navigaBaseUrl;
+
+    /** A registration is reusable for this long after its last accepted GPS call. */
+    @Value("${naviga.trip.lease.ttl.minutes:15}")
+    private long leaseTtlMinutes = 15L;
 
     @Autowired
     private RestTemplate restTemplate;
@@ -68,6 +74,88 @@ public class NavigaService {
      */
     private boolean isEnabled() {
         return navigaBaseUrl != null && !navigaBaseUrl.trim().isEmpty();
+    }
+
+    /** Normalize the optional CAR- prefix used by some upstream publishers. */
+    private String normalizeCarId(String carId) {
+        if (carId == null) {
+            return null;
+        }
+        String normalized = carId.trim();
+        return normalized.startsWith("CAR-") ? normalized.substring(4) : normalized;
+    }
+
+    /**
+     * Naviga only accepts GPS updates for cars with an active trip. The local
+     * registry is the source of truth for whether that trip was created in Naviga.
+     * A lease is checked lazily here so a registration left behind by a missed
+     * completion event stops masking the online/idle case.
+     */
+    private boolean hasRegisteredActiveTrip(String normalizedCarId) {
+        return activeRegistration(normalizedCarId).isPresent();
+    }
+
+    private Optional<NavigaTripEntity> activeRegistration(String normalizedCarId) {
+        if (normalizedCarId == null || normalizedCarId.isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<NavigaTripEntity> registration = navigaTripRepository.findByCarId(normalizedCarId);
+        if (registration.isEmpty()) {
+            return Optional.empty();
+        }
+        if (isLeaseExpired(registration.get())) {
+            logger.info("⏳ Naviga trip lease expired for carId={}; dropping local registration", normalizedCarId);
+            navigaTripRepository.deleteByCarId(normalizedCarId);
+            return Optional.empty();
+        }
+        return registration;
+    }
+
+    private boolean isLeaseExpired(NavigaTripEntity entity) {
+        LocalDateTime expiry = entity.getLeaseExpiresAt();
+        if (expiry == null) {
+            // Rows written before leases existed: derive expiry from last seen,
+            // but keep them active when both timestamps are absent.
+            if (entity.getLastSeenAt() == null) {
+                return false;
+            }
+            expiry = entity.getLastSeenAt().plusMinutes(Math.max(1L, leaseTtlMinutes));
+        }
+        return expiry.isBefore(LocalDateTime.now());
+    }
+
+    /** Renewed only after Naviga actually accepted a GPS call. */
+    private void renewLease(String normalizedCarId) {
+        try {
+            Optional<NavigaTripEntity> registration = navigaTripRepository.findByCarId(normalizedCarId);
+            if (registration.isEmpty()) {
+                return;
+            }
+            NavigaTripEntity entity = registration.get();
+            LocalDateTime now = LocalDateTime.now();
+            entity.setLastSeenAt(now);
+            entity.setLeaseExpiresAt(now.plusMinutes(Math.max(1L, leaseTtlMinutes)));
+            navigaTripRepository.save(entity);
+            logger.debug("🔄 Renewed Naviga trip lease: carId={} until={}", normalizedCarId, entity.getLeaseExpiresAt());
+        } catch (Exception e) {
+            logger.warn("⚠️ Could not renew Naviga trip lease for carId={}: {}", normalizedCarId, e.getMessage());
+        }
+    }
+
+    /** Periodic fallback for registrations that never receive another GPS call. */
+    @Scheduled(initialDelayString = "${naviga.trip.lease.cleanup.initial-delay.ms:60000}",
+            fixedDelayString = "${naviga.trip.lease.cleanup.interval.ms:60000}")
+    public void expireStaleLeases() {
+        try {
+            List<NavigaTripEntity> expired = navigaTripRepository.findByLeaseExpiresAtBefore(LocalDateTime.now());
+            if (expired.isEmpty()) {
+                return;
+            }
+            navigaTripRepository.deleteAllInBatch(expired);
+            logger.info("🧹 Reclaimed {} expired Naviga trip registration(s)", expired.size());
+        } catch (Exception e) {
+            logger.warn("⚠️ Failed to reclaim expired Naviga trip leases: {}", e.getMessage());
+        }
     }
 
     @javax.annotation.PostConstruct
@@ -199,6 +287,9 @@ public class NavigaService {
                     NavigaTripEntity tripEntity = new NavigaTripEntity();
                     tripEntity.setTripId(Long.valueOf(trip.getId()));
                     tripEntity.setCarId(request.getCarId());
+                    LocalDateTime registeredAt = LocalDateTime.now();
+                    tripEntity.setLastSeenAt(registeredAt);
+                    tripEntity.setLeaseExpiresAt(registeredAt.plusMinutes(Math.max(1L, leaseTtlMinutes)));
                     navigaTripRepository.save(tripEntity);
                     logger.info("💾 Stored trip in database: carId={}, tripId={}", 
                         request.getCarId(), trip.getId());
@@ -263,8 +354,16 @@ public class NavigaService {
             return;
         }
 
-        if (carId == null || latitude == null || longitude == null) {
+        String normalizedCarId = normalizeCarId(carId);
+        if (normalizedCarId == null || normalizedCarId.isEmpty()
+                || latitude == null || longitude == null) {
             logger.debug("⚠️ Cannot update GPS in Naviga: missing required fields (carId, latitude, longitude)");
+            return;
+        }
+
+        if (!hasRegisteredActiveTrip(normalizedCarId)) {
+            logger.debug("ℹ️ Skipping Naviga GPS update: no active registered trip for carId={}",
+                    normalizedCarId);
             return;
         }
 
@@ -290,12 +389,6 @@ public class NavigaService {
                 request.setTimestamp(DateTimeFormatter.ISO_INSTANT.format(instant));
             }
 
-            // Normalize carId format (ensure it's just the ID, not "CAR-{id}")
-            String normalizedCarId = carId;
-            if (carId.startsWith("CAR-")) {
-                normalizedCarId = carId.substring(4);
-            }
-
             request.setCarId(normalizedCarId);
 
             // Make API call
@@ -315,7 +408,8 @@ public class NavigaService {
                     entity,
                     String.class);
 
-            if (response.getStatusCode() == HttpStatus.OK) {
+            if (response.getStatusCode().is2xxSuccessful()) {
+                renewLease(normalizedCarId);
                 logger.debug("✅ Successfully updated GPS in Naviga: carId={}", normalizedCarId);
             } else {
                 logger.warn("⚠️ Unexpected response from Naviga GPS API: status={}, body={}",
@@ -324,7 +418,8 @@ public class NavigaService {
 
         } catch (HttpClientErrorException e) {
             if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
-                logger.debug("⚠️ Naviga API returned 404 Not Found - Car has no active trip: carId={}", carId);
+                logger.debug("⚠️ Naviga API returned 404 Not Found - Car has no active trip: carId={}",
+                        normalizedCarId);
             } else if (e.getStatusCode() == HttpStatus.BAD_REQUEST) {
                 logger.warn("⚠️ Naviga API returned 400 Bad Request - Invalid GPS data: {}",
                         e.getResponseBodyAsString());
@@ -352,25 +447,20 @@ public class NavigaService {
             return;
         }
 
-        if (carId == null || gpsUpdateRequests == null || gpsUpdateRequests.isEmpty()) {
+        String normalizedCarId = normalizeCarId(carId);
+        if (normalizedCarId == null || normalizedCarId.isEmpty()
+                || gpsUpdateRequests == null || gpsUpdateRequests.isEmpty()) {
             logger.debug("⚠️ Cannot update GPS batch in Naviga: missing carId or empty updates list");
             return;
         }
 
-        // Normalize carId format (ensure it's just the ID, not "CAR-{id}")
-        String normalizedCarId = carId;
-        if (carId.startsWith("CAR-")) {
-            normalizedCarId = carId.substring(4);
-        }
-
-        // Do not drop GPS batches when no Naviga trip is registered locally.
-        // The app still publishes location while a driver is online/idle, and the
-        // canonical vehicle-location fanout is fed by MqttLocationListenerService.
-        // Naviga itself will answer 404 for cars without an active trip; that is a
-        // normal, harmless response rather than a reason to discard the samples.
-        if (!navigaTripRepository.existsByCarId(normalizedCarId)) {
-            logger.debug("ℹ️ No local active Naviga trip for carId={}; forwarding batch anyway ({} points)",
+        // The canonical vehicle-location fanout is published before Naviga is
+        // called, so skipping Naviga here does not affect online/idle vehicle
+        // tracking. Naviga only accepts GPS while an active trip is registered.
+        if (!hasRegisteredActiveTrip(normalizedCarId)) {
+            logger.debug("ℹ️ Skipping Naviga GPS batch: no active registered trip for carId={} ({} points)",
                     normalizedCarId, gpsUpdateRequests.size());
+            return;
         }
 
         try {
@@ -393,6 +483,9 @@ public class NavigaService {
                     entity,
                     String.class);
 
+            if (response.getStatusCode().is2xxSuccessful()) {
+                renewLease(normalizedCarId);
+            }
             if (response.getStatusCode() == HttpStatus.OK && response.getBody() != null) {
                 // Log after successful send
                 logger.info("✅ Sent {} GPS updates to Naviga API in single batch for carId={}",
@@ -459,14 +552,11 @@ public class NavigaService {
 
         } catch (HttpClientErrorException e) {
             if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
-                logger.debug("⚠️ Naviga API returned 404 Not Found - Car has no active trip: carId={}", carId);
-                // Remove from database since trip doesn't exist in Naviga
-                try {
-                    navigaTripRepository.deleteByCarId(normalizedCarId);
-                    logger.info("🗑️ Removed stale trip from database: carId={}", normalizedCarId);
-                } catch (Exception dbError) {
-                    logger.error("❌ Failed to remove trip from database: {}", dbError.getMessage());
-                }
+                // A 404 can be a transient Naviga view or a trip that ended before
+                // the completion event arrived. Do not delete the registration on
+                // every batch: its lease expires on its own (lazily or via cleanup).
+                logger.warn("⚠️ Naviga 404 for carId={}; keeping local registration until lease expires",
+                        normalizedCarId);
             } else if (e.getStatusCode() == HttpStatus.BAD_REQUEST) {
                 logger.warn("⚠️ Naviga API returned 400 Bad Request - Invalid GPS data: {}",
                         e.getResponseBodyAsString());

@@ -21,6 +21,8 @@ spring:
     port: 5672
     username: admin
     password: admin
+    publisher-confirm-type: correlated
+    publisher-returns: true
   
   data:
     redis:
@@ -77,3 +79,9 @@ navigation:
   persistence:
     periodic-save-interval-seconds: 10
     snapshot-retention-days: 30
+  outbox:
+    poll-ms: 1000
+    batch-size: 50
+    max-attempts: 5
+    backoff-ms: 1000
+    confirm-timeout-ms: 5000

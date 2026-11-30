@@ -25,6 +25,8 @@ spring:
     port: 5672
     username: admin
     password: admin
+    publisher-confirm-type: correlated
+    publisher-returns: true
 
 mqtt:
   client.id: cavgomqt
@@ -63,5 +65,21 @@ firebase:
 naviga:
   base:
     url: http://localhost:8080
+  trip:
+    lease:
+      # A registration is reusable this long after the last accepted GPS call;
+      # expired rows are reclaimed lazily and by the periodic cleanup.
+      ttl:
+        minutes: 15
+      cleanup:
+        interval:
+          ms: 60000
+outbox:
+  relay:
+    interval-ms: 1000
+    batch-size: 100
+    max-attempts: 5
+    retry-backoff-ms: 1000
+    claim-lease-ms: 30000
 server:
   port: 5090

@@ -5,6 +5,8 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -33,6 +35,9 @@ public interface NavigaTripRepository extends JpaRepository<NavigaTripEntity, Lo
      * Check if trip ID exists
      */
     boolean existsByTripId(Long tripId);
+
+    /** Leases that can be reclaimed by the periodic cleanup. */
+    List<NavigaTripEntity> findByLeaseExpiresAtBefore(LocalDateTime cutoff);
 
     /**
      * Delete trip by car ID

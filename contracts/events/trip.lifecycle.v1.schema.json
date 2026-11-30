@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gocavgo.com/contracts/events/trip.lifecycle.v1.schema.json",
+  "title": "Trip lifecycle v1 (generic)",
+  "description": "Shared envelope shape for trip.started.v1, trip.updated.v1, trip.cancelled.v1 and trip.deleted.v1. Owner: cavgotrips.",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "occurred_at", "recorded_at", "source_service", "data"],
+  "properties": {
+    "event_type": {
+      "enum": [
+        "trip.started.v1",
+        "trip.updated.v1",
+        "trip.cancelled.v1",
+        "trip.deleted.v1"
+      ]
+    },
+    "data": {
+      "type": "object",
+      "required": ["trip_id", "car_id", "driver_id", "status"],
+      "properties": {
+        "trip_id": { "type": "string" },
+        "car_id": { "type": "string" },
+        "driver_id": { "type": ["string", "null"] },
+        "status": { "type": "string" },
+        "completed_at": { "type": ["string", "null"], "format": "date-time" },
+        "origin": { "type": "object" },
+        "destination": { "type": "object" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

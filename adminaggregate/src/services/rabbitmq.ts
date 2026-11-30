@@ -39,6 +39,7 @@ export interface MessageHandlers {
   onVehicleEvent: (message: Buffer) => Promise<void>;
   onDriverEvent: (message: Buffer) => Promise<void>;
   onLocationUpdate: (message: Buffer) => Promise<void>;
+  onCanonicalEvent: (message: Buffer) => Promise<void>;
   onTripEvent: (message: Buffer) => Promise<void>;
   onNavigaTripUpdate: (message: Buffer) => Promise<void>;
   onNavigaLocationUpdate: (message: Buffer) => Promise<void>;
@@ -294,11 +295,22 @@ export async function setupSubscriptions(handlers: MessageHandlers): Promise<voi
   try {
     const ch = await getChannel();
 
+    // Canonical domain-event backbone. Legacy fanouts remain bound during migration.
+    await ch.assertExchange("cavgo.events", "topic", { durable: true });
+
+    // Failed messages are preserved here instead of being silently discarded.
+    // Publishing explicitly avoids changing x-dead-letter-exchange arguments on
+    // queues that already exist in production (RabbitMQ rejects that change).
+    await ch.assertExchange("cavgo.events.dlx", "fanout", { durable: true });
+    const deadLetterQueue = await ch.assertQueue("cavgo.events.dlq", { durable: true });
+    await ch.bindQueue(deadLetterQueue.queue, "cavgo.events.dlx", "");
+
     // Declare fanout exchanges (durable to match existing exchanges)
     await ch.assertExchange("vehicle.location.updates.fanout", "fanout", { durable: true });
     await ch.assertExchange("vehicle.events", "fanout", { durable: true });
     await ch.assertExchange("driver.events", "fanout", { durable: true });
-    await ch.assertExchange("trips.fanout", "fanout", { durable: true });
+    // `trips.fanout` had no active publisher; the queue below is retained only
+    // so any already-queued legacy messages can be drained, then retired.
 
     // Declare Naviga fanout exchanges
     await ch.assertExchange("cavgomqt.trip.updates", "fanout", { durable: true });
@@ -315,6 +327,7 @@ export async function setupSubscriptions(handlers: MessageHandlers): Promise<voi
     // dropped terminal trip events while adminaggregate was redeploying, which
     // left stale active-trip projections behind.
     const locationQueue = await ch.assertQueue("adminaggregate.location.updates.queue", { durable: true });
+    const canonicalEventsQueue = await ch.assertQueue("adminaggregate.canonical.events.queue", { durable: true });
     const vehicleEventsQueue = await ch.assertQueue("adminaggregate.vehicle.events.queue", { durable: true });
     const driverEventsQueue = await ch.assertQueue("adminaggregate.driver.events.queue", { durable: true });
     const tripEventsQueue = await ch.assertQueue("adminaggregate.trip.events.queue", { durable: true });
@@ -331,9 +344,11 @@ export async function setupSubscriptions(handlers: MessageHandlers): Promise<voi
 
     // Bind queues to exchanges
     await ch.bindQueue(locationQueue.queue, "vehicle.location.updates.fanout", "");
+    await ch.bindQueue(canonicalEventsQueue.queue, "cavgo.events", "cavgo.location.v1.vehicle.#");
     await ch.bindQueue(vehicleEventsQueue.queue, "vehicle.events", "");
     await ch.bindQueue(driverEventsQueue.queue, "driver.events", "");
-    await ch.bindQueue(tripEventsQueue.queue, "trips.fanout", "");
+    // No re-bind to trips.fanout: it is a dead exchange. The consumer below
+    // remains as a drain for messages already stored in the durable queue.
 
     // Bind Naviga queues to exchanges
     await ch.bindQueue(navigaTripUpdatesQueue.queue, "cavgomqt.trip.updates", "");
@@ -390,7 +405,27 @@ export async function setupSubscriptions(handlers: MessageHandlers): Promise<voi
             ch.ack(msg);
           } catch (error) {
             logError(errorEvent, error, { queue });
-            ch.nack(msg, false, false); // Reject and don't requeue
+            try {
+              ch.publish(
+                "cavgo.events.dlx",
+                "",
+                msg.content,
+                {
+                  persistent: true,
+                  headers: {
+                    ...(msg.properties.headers ?? {}),
+                    "x-original-queue": queue,
+                    "x-original-exchange": msg.fields.exchange,
+                    "x-original-routing-key": msg.fields.routingKey,
+                    "x-failure-reason": errorEvent,
+                    "x-failed-at": new Date().toISOString(),
+                  },
+                }
+              );
+            } catch (dlqError) {
+              logError("RABBITMQ_DEAD_LETTER_PUBLISH_FAILED", dlqError, { queue });
+            }
+            ch.nack(msg, false, false); // Reject; the copy is stored in the DLQ
           }
         }
       });
@@ -398,6 +433,7 @@ export async function setupSubscriptions(handlers: MessageHandlers): Promise<voi
     }
 
     await consumeQueue(locationQueue.queue, handlers.onLocationUpdate, "RABBITMQ_LOCATION_HANDLER_FAILED");
+    await consumeQueue(canonicalEventsQueue.queue, handlers.onCanonicalEvent, "RABBITMQ_CANONICAL_EVENT_HANDLER_FAILED");
     await consumeQueue(vehicleEventsQueue.queue, handlers.onVehicleEvent, "RABBITMQ_VEHICLE_HANDLER_FAILED");
     await consumeQueue(driverEventsQueue.queue, handlers.onDriverEvent, "RABBITMQ_DRIVER_HANDLER_FAILED");
     await consumeQueue(tripEventsQueue.queue, handlers.onTripEvent, "RABBITMQ_TRIP_HANDLER_FAILED");

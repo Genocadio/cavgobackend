@@ -13,28 +13,58 @@ vehicles/{carId}/location/batch
 - **{carId}**: The unique ID of the vehicle (string).
 - **QoS**: 1 (At least once delivery).
 
-The Android client also publishes a JSON fallback channel while signed in:
+The old JSON channel `users/{userId}/location/update` is **removed**. Current Android builds do not publish it and `cavgomqt` no longer subscribes to it:
 
 ```
-users/{userId}/location/update
+users/{userId}/location/update   # not consumed
 ```
 
-- Payload: `{ "userId", "vehicleId"?, "latitude", "longitude", "speed" (m/s), "bearing"?, "accuracy"?, "timestamp" }`
-- The backend consumes this topic and forwards it to the same vehicle-location fanout when `vehicleId` is present.
+- Current builds attach `user_id` to the protobuf `LocationBatch` instead. When the batch has no `user_id`, the backend leaves driver-state untouched and processes only the GPS points.
 
 ## 🔗 Channel map (driver GPS / trip data)
 
 | Channel | Producer → consumer | Payload / units |
 | --- | --- | --- |
 | `vehicles/{vehicleId}/location/batch` | Android → cavgomqt | Protobuf `LocationBatch`; speed **m/s**, timestamp **ms** |
-| `users/{userId}/location/update` | Android → cavgomqt | JSON; speed **m/s**, timestamp **ms**, requires `vehicleId` for car updates |
-| `vehicle.location.updates.fanout` (RabbitMQ) | cavgomqt → cavgomain + adminaggregate | `VehicleLocationUpdateMessage`; `current_speed` **km/h** |
+| `users/{userId}/location/update` | removed (not consumed) | Current builds put `user_id` in the vehicle batch instead |
+| `vehicle.location.updates.fanout` (RabbitMQ) | cavgomqt → cavgomain + adminaggregate (legacy, migration only) | `VehicleLocationUpdateMessage`; `current_speed` **km/h** |
+| `cavgo.events` (RabbitMQ topic) | cavgomqt → adminaggregate + cavgomain | `vehicle.location.observed.v1`; `speed_mps`, `accuracy_m`, `occurred_at`, `event_id` |
 | `cavgomqt.location.updates` (RabbitMQ) | cavgomqt → adminaggregate | `NavigaLocationUpdateEvent`; raw GPS speed **m/s**, converted to km/h by the consumer |
 | `cavgomqt.trip.updates` (RabbitMQ) | cavgomqt → cavgotrips + adminaggregate | `NavigaTripUpdateEvent`; `currentLocation.speed` **m/s**, converted to km/h by consumers |
 | `car/{vehicleId}/trip` | cavgomqt → Android | Trip lifecycle event; Android uses it to trigger a state reload |
 | `car/{vehicleId}/trip/updates` | cavgomqt → Android | Flat `NavigaTripDto`; waypoint progress + `currentLocation.speed` **m/s** (Android converts for UI) |
 
 `trip/{tripId}/booking*`, `car/{vehicleId}/ping`, and `car/{vehicleId}/settings` are configured but are not part of the driver location/speed path.
+
+## 🧩 Canonical location event
+
+`cavgomqt` is an edge adapter: it decodes MQTT/protobuf and publishes the same GPS sample once as the canonical fact `vehicle.location.observed.v1` on the `cavgo.events` topic exchange.
+
+```json
+{
+  "event_id": "2d9f...",
+  "event_type": "vehicle.location.observed.v1",
+  "schema_version": "1.0",
+  "occurred_at": "2026-11-30T02:00:10.194Z",
+  "recorded_at": "2026-11-30T02:00:15.409Z",
+  "source_service": "cavgomqt",
+  "data": {
+    "car_id": "2",
+    "latitude": -1.9546684,
+    "longitude": 30.052621,
+    "speed_mps": 9.861,
+    "accuracy_m": 100.0,
+    "bearing_deg": null
+  }
+}
+```
+
+Key points:
+
+- Speed is always **m/s** in the canonical event; the legacy fanout remains **km/h** for compatibility.
+- `event_id` is deterministic from `(car_id, occurred_at, latitude, longitude)`. Consumers use the same key to dedupe against legacy representations of the sample.
+- The legacy fanout is still published during migration, so existing consumers cannot miss data. It will be removed only after all consumers are verified on `cavgo.events`.
+- Failed consumer deliveries are written to `cavgo.events.dlq` via `cavgo.events.dlx` instead of being discarded.
 
 ## 📦 Payload Format (Protobuf)
 
@@ -60,6 +90,7 @@ message LocationBatch {
   string vehicleId = 1;
   string plate = 2;       // Vehicle license plate
   repeated LocationPoint points = 3;
+  string user_id = 4;     // Signed-in user, empty when signed out
 }
 ```
 

@@ -23,7 +23,7 @@ public class DriverStateInboundHandler {
     }
 
     public void handleUserLocation(String userId, String vehicleId) {
-        if (userId == null || userId.isBlank()) return;
+        if (userId == null || userId.isBlank() || vehicleId == null || vehicleId.isBlank()) return;
         try {
             driverStateService.reportVehicleFromLocation(Long.valueOf(userId), Long.valueOf(vehicleId));
         } catch (NumberFormatException ignored) {

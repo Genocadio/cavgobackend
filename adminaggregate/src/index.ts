@@ -91,6 +91,7 @@ export async function main(): Promise<void> {
     onVehicleEvent: eventHandlers.handleVehicleEvent,
     onDriverEvent: eventHandlers.handleDriverEvent,
     onLocationUpdate: eventHandlers.handleLocationUpdate,
+    onCanonicalEvent: eventHandlers.handleCanonicalEvent,
     onTripEvent: eventHandlers.handleTripEvent,
     onNavigaTripUpdate: eventHandlers.handleNavigaTripUpdate,
     onNavigaLocationUpdate: eventHandlers.handleNavigaLocationUpdate,

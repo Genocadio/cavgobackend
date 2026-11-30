@@ -1,5 +1,7 @@
 package com.nexxserve.cavgomqt.config;
 
+import com.nexxserve.cavgomqt.outbox.OutboxPublisher;
+import com.nexxserve.cavgomqt.outbox.RabbitOutboxPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.*;
@@ -9,6 +11,7 @@ import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
 import org.springframework.amqp.support.converter.MessageConverter;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -19,7 +22,6 @@ public class RabbitMQConfig {
 
     public static final String BOOKINGS_QUEUE = "bookings.queue";
     public static final String TRIPS_QUEUE = "tripservicesend";
-    public static final String TRIPS_PUBLISHER_QUEUE = "trips.publisher.queue";
     // Trip Service fanout exchange we must subscribe to
     public static final String TRIP_SERVICE_TRIPS_UPDATES_EXCHANGE = "tripservice.trips.updates";
     public static final String BOOKINGS_BUNDLE_QUEUE = "bookingbundles.queue";
@@ -37,6 +39,15 @@ public class RabbitMQConfig {
     public static final String CAVGOMQT_TRIP_UPDATES_EXCHANGE = "cavgomqt.trip.updates";
     public static final String CAVGOMQT_DRIVER_EVENTS_QUEUE = "cavgomqt.driver-state.driver.events.queue";
     public static final String CAVGOMQT_VEHICLE_EVENTS_QUEUE = "cavgomqt.driver-state.vehicle.events.queue";
+
+    /** Canonical domain-event backbone. Routing keys are versioned by domain. */
+    public static final String CANONICAL_EVENTS_EXCHANGE = "cavgo.events";
+
+    @Bean
+    public TopicExchange canonicalEventsExchange() {
+        logger.info("Declaring canonical domain events exchange: {}", CANONICAL_EVENTS_EXCHANGE);
+        return new TopicExchange(CANONICAL_EVENTS_EXCHANGE, true, false);
+    }
 
     @Bean
     public FanoutExchange cavgomqtLocationUpdatesExchange() {
@@ -76,13 +87,8 @@ public class RabbitMQConfig {
                 .build();
     }
 
-    @Bean
-    public Queue tripsPublisherQueue() {
-        return QueueBuilder.durable(TRIPS_PUBLISHER_QUEUE)
-                .withArgument("x-dead-letter-exchange", "")
-                .withArgument("x-dead-letter-routing-key", TRIPS_PUBLISHER_QUEUE + ".dlq")
-                .build();
-    }
+    // Removed trips.publisher.queue: no producer or consumer referenced it.
+    // Trip lifecycle now travels on the canonical `cavgo.events` exchange.
 
     @Bean
     public Queue bookingsDeadLetterQueue() {
@@ -92,11 +98,6 @@ public class RabbitMQConfig {
     @Bean
     public Queue tripsDeadLetterQueue() {
         return QueueBuilder.durable(TRIPS_QUEUE + ".dlq").build();
-    }
-
-    @Bean
-    public Queue tripsPublisherDeadLetterQueue() {
-        return QueueBuilder.durable(TRIPS_PUBLISHER_QUEUE + ".dlq").build();
     }
 
     @Bean
@@ -249,10 +250,30 @@ public class RabbitMQConfig {
     }
 
     @Bean
-    public RabbitTemplate rabbitTemplate(ConnectionFactory connectionFactory) {
+    public RabbitTemplate rabbitTemplate(ConnectionFactory connectionFactory,
+            MessageConverter jsonMessageConverter) {
         RabbitTemplate template = new RabbitTemplate(connectionFactory);
-        template.setMessageConverter(jsonMessageConverter());
+        template.setMessageConverter(jsonMessageConverter);
         return template;
+    }
+
+    /**
+     * Dedicated template for the relay: mandatory routing and confirm/return
+     * callbacks are isolated from ordinary ingress/egress publishers.
+     */
+    @Bean
+    public RabbitTemplate outboxRabbitTemplate(ConnectionFactory connectionFactory,
+            MessageConverter jsonMessageConverter) {
+        RabbitTemplate template = new RabbitTemplate(connectionFactory);
+        template.setMessageConverter(jsonMessageConverter);
+        template.setMandatory(true);
+        return template;
+    }
+
+    @Bean
+    public OutboxPublisher outboxPublisher(
+            @Qualifier("outboxRabbitTemplate") RabbitTemplate outboxRabbitTemplate) {
+        return new RabbitOutboxPublisher(outboxRabbitTemplate);
     }
 
     @Bean

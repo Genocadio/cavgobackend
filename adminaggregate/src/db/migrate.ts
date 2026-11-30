@@ -307,6 +307,17 @@ export async function migrate(): Promise<void> {
       );
     `);
 
+    // Consumer-side idempotency ledger. The composite primary key is the atomic
+    // claim: INSERT ... ON CONFLICT DO NOTHING decides exactly one replica wins.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS processed_events (
+        consumer_name TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (consumer_name, event_id)
+      );
+    `);
+
     // Create trip_snapshots table to persist booking snapshots between restarts
     await client.query(`
       CREATE TABLE IF NOT EXISTS trip_snapshots (

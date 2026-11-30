@@ -21,6 +21,8 @@ spring:
     port: 5672
     username: admin
     password: admin
+    publisher-confirm-type: correlated
+    publisher-returns: true
 mqtt:
   client:
     id: cavgomqt
@@ -71,6 +73,13 @@ naviga:
     url: http://navigation:6040
 server:
   port: 6090
+outbox:
+  relay:
+    interval-ms: 1000
+    batch-size: 100
+    max-attempts: 5
+    retry-backoff-ms: 1000
+    claim-lease-ms: 30000
 vehicle:
   backend:
     url: http://cavgomain:6060

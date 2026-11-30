@@ -119,18 +119,24 @@ public class GpsController {
                 }
             }
 
-            // Build current location using the last processed update
-            // Find the last valid update to get speed/heading
+            // Build current location from the state that was actually processed.
+            // Using the raw request here could emit a speed from a rejected batch
+            // element and bypass the NavigationService sanity clamp.
             GpsUpdateRequest lastUpdate = updates.stream()
                     .filter(u -> u.getTimestamp() != null)
                     .max(Comparator.comparing(GpsUpdateRequest::getTimestamp))
                     .orElse(updates.get(updates.size() - 1));
 
+            Double sanitizedSpeed = result.state.getCurrentSpeed();
+            if (sanitizedSpeed == null || !Double.isFinite(sanitizedSpeed) || sanitizedSpeed < 0d) {
+                sanitizedSpeed = 0d;
+            }
+
             CurrentLocation currentLocation = CurrentLocation.builder()
                     .carId(carId)
                     .latitude(result.snappedLocation[0]) // Map-matched latitude
                     .longitude(result.snappedLocation[1]) // Map-matched longitude
-                    .speed(lastUpdate.getSpeed())
+                    .speed(sanitizedSpeed)
                     .heading(lastUpdate.getHeading())
                     .timestamp(lastUpdate.getTimestamp() != null ? lastUpdate.getTimestamp() : Instant.now())
                     .build();

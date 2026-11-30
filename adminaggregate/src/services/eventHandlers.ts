@@ -1,4 +1,4 @@
-import type { VehicleEvent, DriverEvent, LocationUpdate, VehicleResponseDto, CompanyUserResponseDto, CurreLocation, TripEventMessage, RemoteTrip, NavigaTripUpdateEvent, NavigaLocationUpdateEvent, NavigaLocationDto, TripServiceEvent, TripSnapshot, Trip } from "../types";
+import type { VehicleEvent, DriverEvent, LocationUpdate, VehicleResponseDto, CompanyUserResponseDto, CurreLocation, TripEventMessage, RemoteTrip, NavigaTripUpdateEvent, NavigaLocationUpdateEvent, NavigaLocationDto, TripServiceEvent, TripSnapshot, Trip, CanonicalEventEnvelope, VehicleLocationObservedData } from "../types";
 import { mapVehicleResponseDtoToCar } from "../mappers/vehicleMapper";
 import { mapCompanyUserResponseDtoToDriver } from "../mappers/driverMapper";
 import { mapRemoteTripToLocalTrip, mapTripServiceTripToLocalTrip } from "../mappers/tripMapper";
@@ -13,16 +13,137 @@ import { updateTripMetrics } from "./tripMetricsService";
 import * as syncService from "./syncService";
 import * as tripOccupancyService from "./tripOccupancyService";
 import { pubsub, TRIGGERS } from "./pubsub";
+import { locationDedupeKey, normalizeLocationTimestampMs, shouldProcessLocation } from "./locationDedupe";
+import { isFreshLocationSample } from "./locationFreshness";
+import { CANONICAL_LOCATION_EVENT_TYPE, validateCanonicalEvent } from "./canonicalEventValidation";
+import { deriveEventId } from "./eventIds";
+import {
+  CANONICAL_EVENTS_CONSUMER,
+  NAVIGA_LOCATION_CONSUMER,
+  NAVIGA_TRIP_CONSUMER,
+  claimEventId,
+  releaseEventId,
+} from "../repositories/processedEvents";
 
 /** Missing/NaN/Infinity means "not reported" — never a measured zero. */
 function finiteOrNull(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-/** Naviga GPS samples are m/s; cars.current_location stores km/h. */
+/** 162 km/h — anything above is a GPS/clock glitch, not a vehicle speed. */
+const MAX_PLAUSIBLE_SPEED_KMH = 162;
+
+function speedKmhOrNull(value: number | null | undefined): number | null {
+  const kmh = finiteOrNull(value);
+  if (kmh == null) return null;
+  return Math.min(Math.max(kmh, 0), MAX_PLAUSIBLE_SPEED_KMH);
+}
+
+/** Naviga/canonical GPS samples are m/s; cars.current_location stores km/h. */
 function kmhOrNull(value: number | null | undefined): number | null {
   const metresPerSecond = finiteOrNull(value);
-  return metresPerSecond == null ? null : metresPerSecond * 3.6;
+  if (metresPerSecond == null) return null;
+  return speedKmhOrNull(metresPerSecond * 3.6);
+}
+
+interface NormalizedVehicleLocation {
+  carId: string;
+  timestampMs: number;
+  latitude: number;
+  longitude: number;
+  speedKmh: number | null;
+  bearing: number | null;
+  accuracy: number | null;
+  source: string;
+}
+
+/**
+ * Durable idempotency guard. A failed delivery releases its claim so the DLQ
+ * replay can retry; a successful one stays claimed forever.
+ */
+async function withClaimedEvent(
+  consumerName: string,
+  eventId: string,
+  apply: () => Promise<void>
+): Promise<boolean> {
+  if (!(await claimEventId(consumerName, eventId))) {
+    console.log(JSON.stringify({
+      level: "DEBUG",
+      event: "EVENT_DUPLICATE_SKIPPED",
+      consumerName,
+      eventId,
+    }));
+    return false;
+  }
+
+  try {
+    await apply();
+    return true;
+  } catch (error) {
+    try {
+      await releaseEventId(consumerName, eventId);
+    } catch (releaseError) {
+      console.error(JSON.stringify({
+        level: "ERROR",
+        event: "EVENT_CLAIM_RELEASE_FAILED",
+        consumerName,
+        eventId,
+        error: releaseError instanceof Error ? releaseError.message : String(releaseError),
+      }));
+    }
+    throw error;
+  }
+}
+
+/** Common projection writer. Legacy and canonical representations share a dedupe key. */
+async function persistVehicleLocation(sample: NormalizedVehicleLocation): Promise<boolean> {
+  const key = locationDedupeKey(sample.carId, sample.timestampMs, sample.latitude, sample.longitude);
+  if (!shouldProcessLocation(key)) {
+    console.log(JSON.stringify({
+      level: "DEBUG",
+      event: "VEHICLE_LOCATION_DUPLICATE_SKIPPED",
+      carId: sample.carId,
+      timestamp: sample.timestampMs,
+      source: sample.source,
+    }));
+    return false;
+  }
+
+  // Shared freshness guard: no future-dated or out-of-order sample may move a
+  // car's read model backwards, regardless of which exchange delivered it.
+  const latestTimestampMs = await carLocationRepository.getLatestLocationTimestampMs(sample.carId);
+  if (!isFreshLocationSample(sample.timestampMs, latestTimestampMs)) {
+    console.warn(JSON.stringify({
+      level: "WARN",
+      event: "VEHICLE_LOCATION_STALE_SKIPPED",
+      carId: sample.carId,
+      timestamp: sample.timestampMs,
+      latestTimestamp: latestTimestampMs,
+      source: sample.source,
+    }));
+    return false;
+  }
+
+  const assignment = await assignmentRepository.getDriverCarAssignmentByCarId(sample.carId);
+  const currentLocation: CurreLocation = {
+    location: { lat: sample.latitude, lng: sample.longitude },
+    speed: sample.speedKmh,
+    bearing: sample.bearing,
+    timestamp: sample.timestampMs,
+  };
+
+  await carRepository.updateCarLocation(sample.carId, currentLocation);
+  await carLocationRepository.createCarLocation({
+    carId: sample.carId,
+    driverId: assignment?.driver?.id || null,
+    latitude: sample.latitude,
+    longitude: sample.longitude,
+    speed: sample.speedKmh,
+    bearing: sample.bearing,
+    accuracy: sample.accuracy,
+    timestamp: sample.timestampMs,
+  });
+  return true;
 }
 
 export async function handleVehicleEvent(message: Buffer): Promise<void> {
@@ -123,39 +244,54 @@ export async function handleDriverEvent(message: Buffer): Promise<void> {
 export async function handleLocationUpdate(message: Buffer): Promise<void> {
   const update: LocationUpdate = JSON.parse(message.toString());
   const carId = String(update.car_id);
-  
-  // Validate required fields - skip if latitude/longitude are missing
+
   if (update.current_latitude == null || update.current_longitude == null) {
     console.warn(`Skipping location update for car ${carId}: missing latitude or longitude`);
     return;
   }
-  
-  // Create currentLocation object for the car
-  const currentLocation: CurreLocation = {
-    location: {
-      lat: update.current_latitude,
-      lng: update.current_longitude,
-    },
-    speed: finiteOrNull(update.current_speed),
-    bearing: finiteOrNull(update.bearing),
-    timestamp: update.timestamp,
-  };
-  
-  // Update the car's current location in the cars table
-  await carRepository.updateCarLocation(carId, currentLocation);
-  
-  // Also store in car_locations table for history (don't generate ID - it's auto-generated)
-  // Get driverId from assignment if exists
-  const assignment = await assignmentRepository.getDriverCarAssignmentByCarId(carId);
-  await carLocationRepository.createCarLocation({
+
+  const timestampMs = normalizeLocationTimestampMs(update.timestamp);
+  if (timestampMs == null) {
+    console.warn(`Skipping location update for car ${carId}: invalid timestamp ${update.timestamp}`);
+    return;
+  }
+
+  await persistVehicleLocation({
     carId,
-    driverId: assignment?.driver?.id || null,
+    timestampMs,
     latitude: update.current_latitude,
     longitude: update.current_longitude,
-    speed: finiteOrNull(update.current_speed),
+    speedKmh: speedKmhOrNull(update.current_speed),
     bearing: finiteOrNull(update.bearing),
     accuracy: finiteOrNull(update.accuracy),
-    timestamp: update.timestamp,
+    source: "legacy.vehicle.location.updates.fanout",
+  });
+}
+
+/** Canonical path. Same fact as the legacy handler, explicit units in the envelope. */
+export async function handleCanonicalEvent(message: Buffer): Promise<void> {
+  const event: CanonicalEventEnvelope = JSON.parse(message.toString());
+
+  // Invalid deliveries throw so consumeQueue can publish them to cavgo.events.dlx.
+  validateCanonicalEvent(event, CANONICAL_LOCATION_EVENT_TYPE);
+
+  await withClaimedEvent(CANONICAL_EVENTS_CONSUMER, event.event_id, async () => {
+    const data = event.data as unknown as VehicleLocationObservedData;
+    const timestampMs = normalizeLocationTimestampMs(event.occurred_at);
+    if (timestampMs == null) {
+      throw new Error(`invalid occurred_at for canonical event ${event.event_id}`);
+    }
+
+    await persistVehicleLocation({
+      carId: String(data.car_id),
+      timestampMs,
+      latitude: data.latitude,
+      longitude: data.longitude,
+      speedKmh: kmhOrNull(data.speed_mps),
+      bearing: finiteOrNull(data.bearing_deg),
+      accuracy: finiteOrNull(data.accuracy_m),
+      source: "canonical.vehicle.location.observed.v1",
+    });
   });
 }
 
@@ -163,7 +299,7 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
   const rawMessage = message.toString();
   const event: TripEventMessage = JSON.parse(rawMessage);
   const remoteTrip = event.data;
-  
+
   // LOG: What's received from RabbitMQ
   console.log(JSON.stringify({
     level: "INFO",
@@ -205,14 +341,14 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
       driverPhone: remoteTrip.vehicle?.driver?.phone,
     },
   }));
-  
+
   // Extract vehicle ID
   const vehicleId = remoteTrip.vehicle_id
     ? String(remoteTrip.vehicle_id)
     : remoteTrip.vehicle?.id
     ? String(remoteTrip.vehicle.id)
     : null;
-  
+
   if (!vehicleId) {
     console.warn(JSON.stringify({
       level: "WARN",
@@ -222,14 +358,14 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
     }));
     return;
   }
-  
+
   // Find driver by phone number if vehicle has driver info
   let driverId: string | null = null;
   if (remoteTrip.vehicle?.driver?.phone) {
     const driver = await driverRepository.getDriverByPhone(remoteTrip.vehicle.driver.phone);
     driverId = driver?.id || null;
   }
-  
+
   // Map remote trip to local trip with validation
   let localTrip: Trip;
   try {
@@ -300,7 +436,7 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
     // Skip trip creation/update when validation fails
     return;
   }
-  
+
   // LOG: What's processed (after mapping)
   console.log(JSON.stringify({
     level: "INFO",
@@ -331,12 +467,12 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
       assignmentId: localTrip.carDriver.car.id,
     },
   }));
-  
+
   // Upsert trip (check if exists, update or create)
   const existing = await tripRepository.getTripById(localTrip.id);
   const wasCompleted = existing?.status === "completed";
   const wasInProgress = existing?.status === "in_progress";
-  
+
   // Reconcile totalDistance: preserve existing if mapped is 0, but allow
   // updating when the reported remaining distance to the final destination
   // is greater than known totals.
@@ -367,7 +503,7 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
     // Create initial snapshot with all seats available
     await snapshotRepository.createInitialSnapshot(localTrip, localTrip.carDriver.car.capacity);
   }
-  
+
   // LOG: What's saved (after database operations)
   const savedTrip = await tripRepository.getTripById(localTrip.id);
   console.log(JSON.stringify({
@@ -399,7 +535,7 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
       driverId: savedTrip?.carDriver.driver?.id ?? null,
     },
   }));
-  
+
   // Update metrics for all trip create/update/cancel events
   // Note: Revenue/fare is set to 0 as it will be sourced from bookings data (not yet integrated)
   await updateTripMetrics({
@@ -430,7 +566,7 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
         activeCompanyTrips: activeTrips,
       });
     }
-    
+
     // Publish individual trip update
     pubsub.publish(TRIGGERS.TRIP_UPDATED(savedTrip.id), {
       trip: savedTrip,
@@ -439,312 +575,305 @@ export async function handleTripEvent(message: Buffer): Promise<void> {
 }
 
 export async function handleNavigaTripUpdate(message: Buffer): Promise<void> {
-  const event: NavigaTripUpdateEvent = JSON.parse(message.toString());
-  
-  console.log(JSON.stringify({
-    level: "INFO",
-    event: "NAVIGA_TRIP_UPDATE_RECEIVED",
-    tripId: event.trip.id,
-    carId: event.trip.carId,
-    status: event.trip.status,
-    source: event.source,
-    timestamp: event.timestamp,
-    waypointProgressesCount: event.trip.waypointProgresses?.length ?? 0,
-  }));
+  const rawMessage = message.toString();
+  const event: NavigaTripUpdateEvent = JSON.parse(rawMessage);
 
-  // Get the trip by Naviga trip ID (converted to string)
-  const tripId = String(event.trip.id);
-
-  // A Naviga delete is terminal even when the local trip row is already gone.
-  // Handle it before the "trip not found" short circuit so stale snapshots and
-  // subscriptions are still cleared.
-  if (event.trip.status === "DELETED") {
-    await tripOccupancyService.finalizeTerminalTrip("deleted", {
-      id: tripId,
-      vehicle_id: event.trip.carId,
-    });
-    return;
-  }
-
-  let trip = await tripRepository.getTripById(tripId);
-
-  if (!trip) {
-    console.warn(JSON.stringify({
-      level: "WARN",
-      event: "NAVIGA_TRIP_UPDATE_SKIPPED",
-      reason: "trip_not_found",
-      tripId: tripId,
-    }));
-    return;
-  }
-
-  // Update trip status if needed
-  let statusChanged = false;
-  if (event.trip.status === "COMPLETED" && trip.status !== "completed") {
-    trip.status = "completed";
-    statusChanged = true;
-  } else if (event.trip.status === "ACTIVE" && trip.status === "scheduled") {
-    trip.status = "in_progress";
-    statusChanged = true;
-  }
-
-  // Update waypoint progresses: match by waypointIndex to destination index
-  if (event.trip.waypointProgresses && event.trip.waypointProgresses.length > 0) {
+  // Naviga has no canonical event_id; derive one from the raw payload so a
+  // redelivery of this trip update is skipped durably across replicas.
+  await withClaimedEvent(NAVIGA_TRIP_CONSUMER, deriveEventId("naviga-trip", rawMessage), async () => {
     console.log(JSON.stringify({
-      level: "DEBUG",
-      event: "PROCESSING_WAYPOINT_PROGRESSES",
-      tripId: tripId,
-      waypointProgressesCount: event.trip.waypointProgresses.length,
-      destinationsCount: trip.destinations.length,
-      waypointProgresses: event.trip.waypointProgresses.map(wp => ({
-        waypointIndex: wp.waypointIndex,
-        waypointId: wp.waypointId,
-        waypointName: wp.waypointName,
-        state: wp.state,
-        remainingDistance: wp.remainingDistance,
-      })),
-      destinations: trip.destinations.map(d => ({
-        id: d.id,
-        index: d.index,
-        addres: d.addres,
-      })),
+      level: "INFO",
+      event: "NAVIGA_TRIP_UPDATE_RECEIVED",
+      tripId: event.trip.id,
+      carId: event.trip.carId,
+      status: event.trip.status,
+      source: event.source,
+      timestamp: event.timestamp,
+      waypointProgressesCount: event.trip.waypointProgresses?.length ?? 0,
     }));
-    
-    for (const wp of event.trip.waypointProgresses) {
-      // waypointIndex 0 is the origin (published when includeOrigin=true), not a
-      // destination. Destinations are 1-based; destination.index is 0-based.
-      if (wp.waypointIndex <= 0) {
-        console.log(JSON.stringify({
-          level: "DEBUG",
-          event: "NAVIGA_ORIGIN_PROGRESS_SKIPPED",
-          tripId: tripId,
+
+    // Get the trip by Naviga trip ID (converted to string)
+    const tripId = String(event.trip.id);
+
+    // A Naviga delete is terminal even when the local trip row is already gone.
+    // Handle it before the "trip not found" short circuit so stale snapshots and
+    // subscriptions are still cleared.
+    if (event.trip.status === "DELETED") {
+      await tripOccupancyService.finalizeTerminalTrip("deleted", {
+        id: tripId,
+        vehicle_id: event.trip.carId,
+      });
+      return;
+    }
+
+    let trip = await tripRepository.getTripById(tripId);
+
+    if (!trip) {
+      console.warn(JSON.stringify({
+        level: "WARN",
+        event: "NAVIGA_TRIP_UPDATE_SKIPPED",
+        reason: "trip_not_found",
+        tripId: tripId,
+      }));
+      return;
+    }
+
+    // Update trip status if needed
+    let statusChanged = false;
+    if (event.trip.status === "COMPLETED" && trip.status !== "completed") {
+      trip.status = "completed";
+      statusChanged = true;
+    } else if (event.trip.status === "ACTIVE" && trip.status === "scheduled") {
+      trip.status = "in_progress";
+      statusChanged = true;
+    }
+
+    // Update waypoint progresses: match by waypointIndex to destination index
+    if (event.trip.waypointProgresses && event.trip.waypointProgresses.length > 0) {
+      console.log(JSON.stringify({
+        level: "DEBUG",
+        event: "PROCESSING_WAYPOINT_PROGRESSES",
+        tripId: tripId,
+        waypointProgressesCount: event.trip.waypointProgresses.length,
+        destinationsCount: trip.destinations.length,
+        waypointProgresses: event.trip.waypointProgresses.map(wp => ({
           waypointIndex: wp.waypointIndex,
           waypointId: wp.waypointId,
-          reason: "origin_is_not_a_destination",
-        }));
-        continue;
-      }
-      const destination = trip.destinations.find(d => d.index === wp.waypointIndex - 1);
-      
-      if (destination) {
-        // Update remaining distance and time
-        destination.remainingDistance = wp.remainingDistance;
-        destination.passedTime = wp.remainingTime;
-        
-        // Update isPassede based on waypoint state
-        if (wp.state === "DONE" || wp.state === "ARRIVED") {
-          destination.isPassede = true;
-        }
-        
-        console.log(JSON.stringify({
-          level: "DEBUG",
-          event: "WAYPOINT_PROGRESS_UPDATED",
-          tripId: tripId,
-          waypointIndex: wp.waypointIndex,
-          waypointId: wp.waypointId,
-          destinationId: destination.id,
-          destinationIndex: destination.index,
-          destinationAddress: destination.addres,
-          remainingDistance: wp.remainingDistance,
-          remainingTime: wp.remainingTime,
-          state: wp.state,
-          isPassede: destination.isPassede,
-        }));
-      } else {
-        // Check if this is the final route destination that might be missing
-        const isFinalDestination = wp.waypointIndex === trip.destinations.length + 1;
-        
-        console.warn(JSON.stringify({
-          level: "WARN",
-          event: "WAYPOINT_DESTINATION_NOT_FOUND",
-          tripId: tripId,
-          waypointId: wp.waypointId,
-          waypointIndex: wp.waypointIndex,
           waypointName: wp.waypointName,
-          isFinalDestination,
-          expectedDestinationIndex: wp.waypointIndex - 1,
-          availableDestinations: trip.destinations.map(d => ({
-            id: d.id,
-            index: d.index,
-            addres: d.addres,
-          })),
-          maxDestinationIndex: Math.max(...trip.destinations.map(d => d.index)),
-        }));
-        
-        // If this appears to be the final destination and it's missing, 
-        // we should consider this a data integrity issue
-        if (isFinalDestination) {
-          console.error(JSON.stringify({
-            level: "ERROR",
-            event: "MISSING_FINAL_ROUTE_DESTINATION",
+          state: wp.state,
+          remainingDistance: wp.remainingDistance,
+        })),
+        destinations: trip.destinations.map(d => ({
+          id: d.id,
+          index: d.index,
+          addres: d.addres,
+        })),
+      }));
+
+      for (const wp of event.trip.waypointProgresses) {
+        // waypointIndex 0 is the origin (published when includeOrigin=true), not a
+        // destination. Destinations are 1-based; destination.index is 0-based.
+        if (wp.waypointIndex <= 0) {
+          console.log(JSON.stringify({
+            level: "DEBUG",
+            event: "NAVIGA_ORIGIN_PROGRESS_SKIPPED",
             tripId: tripId,
             waypointIndex: wp.waypointIndex,
             waypointId: wp.waypointId,
-            waypointName: wp.waypointName,
-            message: "Route destination appears to be missing from trip destinations. Trip may need to be recreated.",
+            reason: "origin_is_not_a_destination",
           }));
+          continue;
+        }
+        const destination = trip.destinations.find(d => d.index === wp.waypointIndex - 1);
+
+        if (destination) {
+          // Update remaining distance and time
+          destination.remainingDistance = wp.remainingDistance;
+          destination.passedTime = wp.remainingTime;
+
+          // Update isPassede based on waypoint state
+          if (wp.state === "DONE" || wp.state === "ARRIVED") {
+            destination.isPassede = true;
+          }
+
+          console.log(JSON.stringify({
+            level: "DEBUG",
+            event: "WAYPOINT_PROGRESS_UPDATED",
+            tripId: tripId,
+            waypointIndex: wp.waypointIndex,
+            waypointId: wp.waypointId,
+            destinationId: destination.id,
+            destinationIndex: destination.index,
+            destinationAddress: destination.addres,
+            remainingDistance: wp.remainingDistance,
+            remainingTime: wp.remainingTime,
+            state: wp.state,
+            isPassede: destination.isPassede,
+          }));
+        } else {
+          // Check if this is the final route destination that might be missing
+          const isFinalDestination = wp.waypointIndex === trip.destinations.length + 1;
+
+          console.warn(JSON.stringify({
+            level: "WARN",
+            event: "WAYPOINT_DESTINATION_NOT_FOUND",
+            tripId: tripId,
+            waypointId: wp.waypointId,
+            waypointIndex: wp.waypointIndex,
+            waypointName: wp.waypointName,
+            isFinalDestination,
+            expectedDestinationIndex: wp.waypointIndex - 1,
+            availableDestinations: trip.destinations.map(d => ({
+              id: d.id,
+              index: d.index,
+              addres: d.addres,
+            })),
+            maxDestinationIndex: Math.max(...trip.destinations.map(d => d.index)),
+          }));
+
+          // If this appears to be the final destination and it's missing,
+          // we should consider this a data integrity issue
+          if (isFinalDestination) {
+            console.error(JSON.stringify({
+              level: "ERROR",
+              event: "MISSING_FINAL_ROUTE_DESTINATION",
+              tripId: tripId,
+              waypointIndex: wp.waypointIndex,
+              waypointId: wp.waypointId,
+              waypointName: wp.waypointName,
+              message: "Route destination appears to be missing from trip destinations. Trip may need to be recreated.",
+            }));
+          }
         }
       }
     }
-  }
 
-  // Re-check the local trip after any location refresh requirement may have occurred.
-  try {
-    trip = (await tripRepository.getTripById(tripId)) ?? trip;
-  } catch {
-    // keep the mapped trip we already have
-  }
+    // Re-check the local trip after any location refresh requirement may have occurred.
+    try {
+      trip = (await tripRepository.getTripById(tripId)) ?? trip;
+    } catch {
+      // keep the mapped trip we already have
+    }
 
-  // Update current location if available
-  if (event.trip.currentLocation) {
-    const currentLocation: CurreLocation = {
-      location: {
-        lat: event.trip.currentLocation.latitude,
-        lng: event.trip.currentLocation.longitude,
-      },
-      // Naviga publishes m/s; cars.current_location stores km/h.
-      speed: kmhOrNull(event.trip.currentLocation.speed),
-      bearing: finiteOrNull(event.trip.currentLocation.heading),
-      timestamp: new Date(event.trip.currentLocation.timestamp).getTime(),
-    };
-    
-    // Update car's current location
-    await carRepository.updateCarLocation(event.trip.carId, currentLocation);
-  }
+    // Update current location if available, through the shared freshness guard
+    // instead of a direct projection write.
+    if (event.trip.currentLocation) {
+      const timestampMs = normalizeLocationTimestampMs(event.trip.currentLocation.timestamp);
+      if (timestampMs == null) {
+        console.warn(JSON.stringify({
+          level: "WARN",
+          event: "NAVIGA_TRIP_LOCATION_INVALID_TIMESTAMP",
+          carId: event.trip.carId,
+          timestamp: event.trip.currentLocation.timestamp,
+        }));
+      } else {
+        await persistVehicleLocation({
+          carId: event.trip.carId,
+          timestampMs,
+          latitude: event.trip.currentLocation.latitude,
+          longitude: event.trip.currentLocation.longitude,
+          // Naviga publishes m/s; cars.current_location stores km/h.
+          speedKmh: kmhOrNull(event.trip.currentLocation.speed),
+          bearing: finiteOrNull(event.trip.currentLocation.heading),
+          accuracy: null,
+          source: "naviga.trip.update",
+        });
+      }
+    }
 
-  // Reconcile totalDistance using final destination remainingDistance
-  const lastNavDest = trip.destinations && trip.destinations.length > 0 ? trip.destinations[trip.destinations.length - 1] : null;
-  const lastNavRemaining = lastNavDest && typeof lastNavDest.remainingDistance === 'number' && isFinite(lastNavDest.remainingDistance) ? lastNavDest.remainingDistance : null;
-  if (lastNavRemaining != null && lastNavRemaining > (trip.totalDistance ?? 0)) {
-    trip.totalDistance = lastNavRemaining;
-  }
+    // Reconcile totalDistance using final destination remainingDistance
+    const lastNavDest = trip.destinations && trip.destinations.length > 0 ? trip.destinations[trip.destinations.length - 1] : null;
+    const lastNavRemaining = lastNavDest && typeof lastNavDest.remainingDistance === 'number' && isFinite(lastNavDest.remainingDistance) ? lastNavDest.remainingDistance : null;
+    if (lastNavRemaining != null && lastNavRemaining > (trip.totalDistance ?? 0)) {
+      trip.totalDistance = lastNavRemaining;
+    }
 
-  // Save the updated trip
-  trip.updatedAt = Date.now();
-  await tripRepository.updateTrip(trip);
+    // Save the updated trip
+    trip.updatedAt = Date.now();
+    await tripRepository.updateTrip(trip);
 
-  console.log(JSON.stringify({
-    level: "INFO",
-    event: "NAVIGA_TRIP_UPDATE_PROCESSED",
-    tripId: tripId,
-    statusChanged,
-    newStatus: trip.status,
-    destinationsUpdated: trip.destinations.filter(d => d.remainingDistance !== null).length,
-  }));
+    console.log(JSON.stringify({
+      level: "INFO",
+      event: "NAVIGA_TRIP_UPDATE_PROCESSED",
+      tripId: tripId,
+      statusChanged,
+      newStatus: trip.status,
+      destinationsUpdated: trip.destinations.filter(d => d.remainingDistance !== null).length,
+    }));
 
-  // Publish subscription update if status changed or trip is active
-  if (statusChanged || trip.status === "scheduled" || trip.status === "in_progress") {
-    const companyId = trip.carDriver.car.companyId;
-    const activeTrips = await tripRepository.getActiveTripsByCompanyId(companyId);
-    pubsub.publish(TRIGGERS.COMPANY_TRIPS_UPDATED(companyId), {
-      activeCompanyTrips: activeTrips,
+    // Publish subscription update if status changed or trip is active
+    if (statusChanged || trip.status === "scheduled" || trip.status === "in_progress") {
+      const companyId = trip.carDriver.car.companyId;
+      const activeTrips = await tripRepository.getActiveTripsByCompanyId(companyId);
+      pubsub.publish(TRIGGERS.COMPANY_TRIPS_UPDATED(companyId), {
+        activeCompanyTrips: activeTrips,
+      });
+    }
+
+    // Publish individual trip update
+    pubsub.publish(TRIGGERS.TRIP_UPDATED(tripId), {
+      trip: trip,
     });
-  }
-  
-  // Publish individual trip update
-  pubsub.publish(TRIGGERS.TRIP_UPDATED(tripId), {
-    trip: trip,
   });
 }
 
 export async function handleNavigaLocationUpdate(message: Buffer): Promise<void> {
-  const event: NavigaLocationUpdateEvent = JSON.parse(message.toString());
-  
-  console.log(JSON.stringify({
-    level: "INFO",
-    event: "NAVIGA_LOCATION_UPDATE_RECEIVED",
-    carId: event.carId,
-    locationsCount: event.locations.length,
-    timestamp: event.timestamp,
-  }));
+  const rawMessage = message.toString();
+  const event: NavigaLocationUpdateEvent = JSON.parse(rawMessage);
 
-  // Get driver assignment for the car to get driverId
-  const assignment = await assignmentRepository.getDriverCarAssignmentByCarId(event.carId);
-  const driverId = assignment?.driver?.id || null;
+  await withClaimedEvent(NAVIGA_LOCATION_CONSUMER, deriveEventId("naviga-location", rawMessage), async () => {
+    console.log(JSON.stringify({
+      level: "INFO",
+      event: "NAVIGA_LOCATION_UPDATE_RECEIVED",
+      carId: event.carId,
+      locationsCount: event.locations.length,
+      timestamp: event.timestamp,
+    }));
 
-  // Process all locations in the batch and track the newest sample by
-  // timestamp. Replayed/out-of-order batches must not let an older trailing
-  // element overwrite a fresher current location.
-  let latestLocation: NavigaLocationDto | null = null;
-  let latestTimestampMs = Number.NEGATIVE_INFINITY;
+    let processed = 0;
+    let duplicates = 0;
+    let latestLocation: NavigaLocationDto | null = null;
+    let latestTimestampMs = Number.NEGATIVE_INFINITY;
 
-  for (const location of event.locations) {
-    const timestampMs = new Date(location.timestamp).getTime();
-    if (!Number.isFinite(timestampMs)) {
-      console.warn(JSON.stringify({
-        level: "WARN",
-        event: "NAVIGA_LOCATION_INVALID_TIMESTAMP",
-        carId: event.carId,
-        timestamp: location.timestamp,
-      }));
-      continue;
+    for (const location of event.locations) {
+      const timestampMs = normalizeLocationTimestampMs(location.timestamp);
+      if (timestampMs == null) {
+        console.warn(JSON.stringify({
+          level: "WARN",
+          event: "NAVIGA_LOCATION_INVALID_TIMESTAMP",
+          carId: event.carId,
+          timestamp: location.timestamp,
+        }));
+        continue;
+      }
+
+      try {
+        const saved = await persistVehicleLocation({
+          carId: event.carId,
+          timestampMs,
+          latitude: location.latitude,
+          longitude: location.longitude,
+          // This fanout carries raw GPS samples in m/s; stored speed is km/h.
+          speedKmh: kmhOrNull(location.speed),
+          bearing: finiteOrNull(location.heading),
+          accuracy: finiteOrNull(location.accuracy),
+          source: "legacy.cavgomqt.location.updates",
+        });
+
+        if (saved) {
+          processed += 1;
+          if (timestampMs > latestTimestampMs) {
+            latestTimestampMs = timestampMs;
+            latestLocation = location;
+          }
+        } else {
+          duplicates += 1;
+        }
+      } catch (error) {
+        console.error(JSON.stringify({
+          level: "ERROR",
+          event: "NAVIGA_LOCATION_SAVE_FAILED",
+          carId: event.carId,
+          timestamp: location.timestamp,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+      }
     }
 
-    try {
-      // Save location to car_locations table
-      await carLocationRepository.createCarLocation({
-        carId: event.carId,
-        driverId,
-        latitude: location.latitude,
-        longitude: location.longitude,
-        // This fanout carries raw GPS samples in m/s; stored speed is km/h.
-        speed: kmhOrNull(location.speed),
-        bearing: finiteOrNull(location.heading),
-        accuracy: finiteOrNull(location.accuracy),
-        timestamp: timestampMs,
-      });
-    } catch (error) {
-      console.error(JSON.stringify({
-        level: "ERROR",
-        event: "NAVIGA_LOCATION_SAVE_FAILED",
-        carId: event.carId,
-        timestamp: location.timestamp,
-        error: error instanceof Error ? error.message : String(error),
-      }));
-    }
-
-    if (timestampMs > latestTimestampMs) {
-      latestTimestampMs = timestampMs;
-      latestLocation = location;
-    }
-  }
-
-  // Update car's current location with the newest sample in the batch
-  if (latestLocation) {
-    const currentLocation: CurreLocation = {
-      location: {
-        lat: latestLocation.latitude,
-        lng: latestLocation.longitude,
-      },
-      speed: kmhOrNull(latestLocation.speed),
-      bearing: finiteOrNull(latestLocation.heading),
-      timestamp: latestTimestampMs,
-    };
-
-    try {
-      await carRepository.updateCarLocation(event.carId, currentLocation);
-
-      console.log(JSON.stringify({
-        level: "INFO",
-        event: "NAVIGA_LOCATION_UPDATE_PROCESSED",
-        carId: event.carId,
-        locationsSaved: event.locations.length,
-        latestTimestamp: latestLocation.timestamp,
-      }));
-    } catch (error) {
-      console.error(JSON.stringify({
-        level: "ERROR",
-        event: "CAR_LOCATION_UPDATE_FAILED",
-        carId: event.carId,
-        error: error instanceof Error ? error.message : String(error),
-      }));
-    }
-  }
+    console.log(JSON.stringify({
+      level: "INFO",
+      event: "NAVIGA_LOCATION_UPDATE_PROCESSED",
+      carId: event.carId,
+      locationsSaved: processed,
+      duplicatesSkipped: duplicates,
+      latestTimestamp: latestLocation?.timestamp ?? null,
+    }));
+  });
 }
 
 export async function handleTripServiceEvent(message: Buffer): Promise<void> {
   const event: TripServiceEvent = JSON.parse(message.toString());
-  
+
   console.log(JSON.stringify({
     level: "INFO",
     event: "TRIP_SERVICE_EVENT_RECEIVED",
@@ -834,7 +963,7 @@ export async function handleTripServiceEvent(message: Buffer): Promise<void> {
       // Skip trip creation/update when validation fails
       return;
     }
-    
+
     // Check if trip exists
     const existingTrip = await tripRepository.getTripById(localTrip.id);
     // Reconcile totalDistance: preserve existing if mapped is 0, but allow
@@ -859,7 +988,7 @@ export async function handleTripServiceEvent(message: Buffer): Promise<void> {
     }
 
     localTrip.totalDistance = reconciledSvcTotal;
-    
+
     // Handle different event types
     if (event.event === "created") {
       if (existingTrip) {
@@ -927,7 +1056,7 @@ export async function handleTripServiceEvent(message: Buffer): Promise<void> {
     // Update metrics
     const vehicleId = String(event.data.vehicle_id ?? "");
     const driverId = event.data.vehicle?.driver ? String(event.data.vehicle.driver.id) : null;
-    
+
     await updateTripMetrics({
       trip: localTrip,
       vehicleId,
@@ -971,7 +1100,7 @@ export async function handleTripServiceEvent(message: Buffer): Promise<void> {
 export async function handleTripSnapshotUpdate(message: Buffer): Promise<void> {
   try {
     const snapshot: TripSnapshot = JSON.parse(message.toString());
-    const tripId = snapshot.tripId; 
+    const tripId = snapshot.tripId;
 
     // Check if this is the first snapshot for this trip (INITIALIZED event)
     const exists = await snapshotRepository.snapshotExists(tripId);

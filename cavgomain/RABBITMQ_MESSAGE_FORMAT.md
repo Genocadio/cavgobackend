@@ -93,7 +93,7 @@ Vehicle is shutting down or unavailable:
 | `timestamp` | `timestamp` | Long | ✅ Yes | Unix timestamp in milliseconds |
 | `current_latitude` | `currentLatitude` | Double | ⚠️ Required if ONLINE/READY | GPS latitude, null if OFFLINE |
 | `current_longitude` | `currentLongitude` | Double | ⚠️ Required if ONLINE/READY | GPS longitude, null if OFFLINE |
-| `current_speed` | `currentSpeed` | Double | ❌ Optional | Speed in m/s, can be null |
+| `current_speed` | `currentSpeed` | Double | ❌ Optional | Speed in km/h (validated), can be null |
 | `accuracy` | `accuracy` | Double | ❌ Optional | GPS accuracy in meters, defaults to 0.0 |
 | `bearing` | `bearing` | Double | ❌ Optional | Direction in degrees (0-360), can be null |
 

@@ -2,7 +2,10 @@ package repository
 
 import (
 	"cavgotrips/internal/models"
+	"context"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 type LocationRepository interface {
@@ -78,4 +81,14 @@ type TripLogRepository interface {
 	CreateWaypointLog(log *models.TripWaypointLog) error
 	GetByTripID(tripID int64) ([]models.TripLog, error)
 	DeleteLogsByDateRange(startDate, endDate time.Time) error
+}
+
+// OutboxRepository owns the transactional outbox rows. InsertInTx must be
+// called with the same *gorm.DB transaction as the domain writes.
+type OutboxRepository interface {
+	InsertInTx(tx *gorm.DB, event *models.OutboxEvent) error
+	ClaimBatch(ctx context.Context, limit int, now time.Time, workerID string, maxAttempts int) ([]models.OutboxEvent, error)
+	MarkPublished(ctx context.Context, eventID, workerID string, publishedAt time.Time) error
+	MarkFailed(ctx context.Context, eventID, workerID string, availableAt time.Time, lastError string, dead bool) error
+	ReleaseStaleClaims(ctx context.Context, workerID string, olderThan time.Time) error
 }

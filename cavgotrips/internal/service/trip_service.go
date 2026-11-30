@@ -32,6 +32,7 @@ type TripService struct {
 	batchQueues       map[int64][]models.Trip // Company ID -> queue of trips for batch updates
 	batchQueueMu      sync.RWMutex
 	tripExchange      string // Fanout exchange name for trip events
+	writer            LifecycleWriter
 }
 
 func NewTripService(tripRepo repository.TripRepository, routeRepo repository.RouteRepository, locationRepo repository.LocationRepository, vehicleServiceURL string, rabbitMQService *RabbitMQService, sseService *SSEService, sessionService *SessionService, tripLogService *TripLogService, scheduler *TripUpdateScheduler, poster *TripUpdatePoster) *TripService {
@@ -122,6 +123,28 @@ func (s *TripService) syncOccupancyFromTransition(oldStatus, newStatus string, v
 // SetTripExchange sets the fanout exchange name for publishing trip events
 func (s *TripService) SetTripExchange(exchangeName string) {
 	s.tripExchange = exchangeName
+}
+
+// SetLifecycleWriter injects the transaction seam used by lifecycle writes.
+// It must be configured before the service handles requests.
+func (s *TripService) SetLifecycleWriter(writer LifecycleWriter) {
+	s.writer = writer
+}
+
+func (s *TripService) withLifecycleWrite(fn func(tx TripWriteTx) error) error {
+	if s.writer == nil {
+		return errors.New("trip lifecycle writer is not configured")
+	}
+	return s.writer.Write(fn)
+}
+
+// lifecycleLogService returns a log service bound to the transaction's repo.
+// Logging remains best-effort, but its writes share the domain transaction.
+func (s *TripService) lifecycleLogService(tx TripWriteTx) *TripLogService {
+	if s.tripLogService == nil || !s.tripLogService.enabled {
+		return nil
+	}
+	return NewTripLogService(tx.Logs(), true)
 }
 
 // SetSearchManager provides the optional Meilisearch-backed search layer.
@@ -261,177 +284,181 @@ func (s *TripService) CreateTrip(request *models.CreateTripRequest) (*models.Tri
 		return nil, models.NewValidationError(err.Error())
 	}
 
-	// Create trip in database
-	if err := s.tripRepo.Create(trip); err != nil {
-		return nil, err
-	}
+	var createdTrip *models.Trip
 
-	// Create waypoints based on the request parameters
-	if request.NoWaypoints {
-		// Include only passthrough waypoints from the route
-		waypoints := route.Waypoints
-		if request.IsReversed {
-			for i := len(waypoints) - 1; i >= 0; i-- {
-				rw := waypoints[i]
-				if !rw.IsPassThrough {
-					continue
+	// Domain rows and the canonical outbox fact commit together. Legacy
+	// fanout/SSE/search side effects stay outside the transaction.
+	err = s.withLifecycleWrite(func(tx TripWriteTx) error {
+		trips := tx.Trips()
+
+		// Create trip in database
+		if err := trips.Create(trip); err != nil {
+			return err
+		}
+
+		// Create waypoints based on the request parameters
+		if request.NoWaypoints {
+			// Include only passthrough waypoints from the route
+			waypoints := route.Waypoints
+			if request.IsReversed {
+				for i := len(waypoints) - 1; i >= 0; i-- {
+					rw := waypoints[i]
+					if !rw.IsPassThrough {
+						continue
+					}
+					tw := &models.TripWaypoint{
+						TripID:        trip.ID,
+						LocationID:    rw.LocationID,
+						Order:         len(waypoints) - i,
+						Price:         nil,
+						IsCustom:      false,
+						IsPassThrough: true,
+					}
+					if err := trips.CreateWaypoint(tw); err != nil {
+						return err
+					}
 				}
-				tw := &models.TripWaypoint{
-					TripID:        trip.ID,
-					LocationID:    rw.LocationID,
-					Order:         len(waypoints) - i,
-					Price:         nil,
-					IsCustom:      false,
-					IsPassThrough: true,
-				}
-				if err := s.tripRepo.CreateWaypoint(tw); err != nil {
-					return nil, err
+			} else {
+				for _, rw := range waypoints {
+					if !rw.IsPassThrough {
+						continue
+					}
+					tw := &models.TripWaypoint{
+						TripID:        trip.ID,
+						LocationID:    rw.LocationID,
+						Order:         rw.Order,
+						Price:         nil,
+						IsCustom:      false,
+						IsPassThrough: true,
+					}
+					if err := trips.CreateWaypoint(tw); err != nil {
+						return err
+					}
 				}
 			}
-		} else {
-			for _, rw := range waypoints {
+		} else if len(request.CustomWaypoints) > 0 {
+			// Use custom waypoints but ensure route passthroughs are included
+			customByLocation := make(map[int64]models.CreateCustomWaypoint)
+			for _, cw := range request.CustomWaypoints {
+				customByLocation[cw.LocationID] = cw
+			}
+			var tripWaypoints []models.TripWaypoint
+			for _, customWaypoint := range request.CustomWaypoints {
+				if err := s.locationRepo.ValidateExists(customWaypoint.LocationID); err != nil {
+					return models.NewValidationError("invalid location in custom waypoints " + strconv.FormatInt(customWaypoint.LocationID, 10))
+				}
+				isPass := false
+				for _, rw := range route.Waypoints {
+					if rw.IsPassThrough && rw.LocationID == customWaypoint.LocationID {
+						isPass = true
+						break
+					}
+				}
+				tripWaypoints = append(tripWaypoints, models.TripWaypoint{
+					TripID:            trip.ID,
+					LocationID:        customWaypoint.LocationID,
+					Order:             customWaypoint.Order,
+					Price:             customWaypoint.Price,
+					RemainingTime:     customWaypoint.RemainingTime,
+					RemainingDistance: customWaypoint.RemainingDistance,
+					IsCustom:          true,
+					IsPassThrough:     isPass,
+				})
+			}
+			for _, rw := range route.Waypoints {
 				if !rw.IsPassThrough {
 					continue
 				}
-				tw := &models.TripWaypoint{
+				if _, ok := customByLocation[rw.LocationID]; ok {
+					continue
+				}
+				tripWaypoints = append(tripWaypoints, models.TripWaypoint{
 					TripID:        trip.ID,
 					LocationID:    rw.LocationID,
 					Order:         rw.Order,
 					Price:         nil,
 					IsCustom:      false,
 					IsPassThrough: true,
-				}
-				if err := s.tripRepo.CreateWaypoint(tw); err != nil {
-					return nil, err
-				}
+				})
 			}
-		}
-	} else if len(request.CustomWaypoints) > 0 {
-		// Use custom waypoints but ensure route passthroughs are included
-		customByLocation := make(map[int64]models.CreateCustomWaypoint)
-		for _, cw := range request.CustomWaypoints {
-			customByLocation[cw.LocationID] = cw
-		}
-		var tripWaypoints []models.TripWaypoint
-		for _, customWaypoint := range request.CustomWaypoints {
-			if err := s.locationRepo.ValidateExists(customWaypoint.LocationID); err != nil {
-				return nil, models.NewValidationError("invalid location in custom waypoints " + strconv.FormatInt(customWaypoint.LocationID, 10))
-			}
-			isPass := false
-			for _, rw := range route.Waypoints {
-				if rw.IsPassThrough && rw.LocationID == customWaypoint.LocationID {
-					isPass = true
-					break
-				}
-			}
-			tripWaypoints = append(tripWaypoints, models.TripWaypoint{
-				TripID:            trip.ID,
-				LocationID:        customWaypoint.LocationID,
-				Order:             customWaypoint.Order,
-				Price:             customWaypoint.Price,
-				RemainingTime:     customWaypoint.RemainingTime,
-				RemainingDistance: customWaypoint.RemainingDistance,
-				IsCustom:          true,
-				IsPassThrough:     isPass,
-			})
-		}
-		for _, rw := range route.Waypoints {
-			if !rw.IsPassThrough {
-				continue
-			}
-			if _, ok := customByLocation[rw.LocationID]; ok {
-				continue
-			}
-			tripWaypoints = append(tripWaypoints, models.TripWaypoint{
-				TripID:        trip.ID,
-				LocationID:    rw.LocationID,
-				Order:         rw.Order,
-				Price:         nil,
-				IsCustom:      false,
-				IsPassThrough: true,
-			})
-		}
-		sort.SliceStable(tripWaypoints, func(i, j int) bool { return tripWaypoints[i].Order < tripWaypoints[j].Order })
-		for i := range tripWaypoints {
-			tripWaypoints[i].Order = i + 1
-			wp := tripWaypoints[i]
-			if err := s.tripRepo.CreateWaypoint(&wp); err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		// Use route waypoints
-		waypoints := route.Waypoints
-		if request.IsReversed {
-			// Reverse the waypoints and recalculate prices based on total trip price
-			// Original waypoint prices are cumulative from origin -> waypoint.
-			// For reversed trips, price at each waypoint should be from destination -> waypoint,
-			// i.e., (total trip price) - (original cumulative price).
-			totalPrice := *tripPrice
-			for i := len(waypoints) - 1; i >= 0; i-- {
-				routeWaypoint := waypoints[i]
-				var pricePtr *float64
-				if routeWaypoint.IsPassThrough || routeWaypoint.Price == nil {
-					pricePtr = nil
-				} else {
-					calculated := totalPrice - *routeWaypoint.Price
-					if calculated <= 0 {
-						min := 0.01
-						pricePtr = &min
-					} else {
-						cp := calculated
-						pricePtr = &cp
-					}
-				}
-				tripWaypoint := &models.TripWaypoint{
-					TripID:        trip.ID,
-					LocationID:    routeWaypoint.LocationID,
-					Order:         len(waypoints) - i,
-					Price:         pricePtr,
-					IsCustom:      false,
-					IsPassThrough: routeWaypoint.IsPassThrough,
-				}
-
-				if err := s.tripRepo.CreateWaypoint(tripWaypoint); err != nil {
-					return nil, err
+			sort.SliceStable(tripWaypoints, func(i, j int) bool { return tripWaypoints[i].Order < tripWaypoints[j].Order })
+			for i := range tripWaypoints {
+				tripWaypoints[i].Order = i + 1
+				wp := tripWaypoints[i]
+				if err := trips.CreateWaypoint(&wp); err != nil {
+					return err
 				}
 			}
 		} else {
-			// Normal order
-			for _, routeWaypoint := range waypoints {
-				tripWaypoint := &models.TripWaypoint{
-					TripID:        trip.ID,
-					LocationID:    routeWaypoint.LocationID,
-					Order:         routeWaypoint.Order,
-					Price:         routeWaypoint.Price,
-					IsCustom:      false,
-					IsPassThrough: routeWaypoint.IsPassThrough,
-				}
+			// Use route waypoints
+			waypoints := route.Waypoints
+			if request.IsReversed {
+				totalPrice := *tripPrice
+				for i := len(waypoints) - 1; i >= 0; i-- {
+					routeWaypoint := waypoints[i]
+					var pricePtr *float64
+					if routeWaypoint.IsPassThrough || routeWaypoint.Price == nil {
+						pricePtr = nil
+					} else {
+						calculated := totalPrice - *routeWaypoint.Price
+						if calculated <= 0 {
+							min := 0.01
+							pricePtr = &min
+						} else {
+							cp := calculated
+							pricePtr = &cp
+						}
+					}
+					tripWaypoint := &models.TripWaypoint{
+						TripID:        trip.ID,
+						LocationID:    routeWaypoint.LocationID,
+						Order:         len(waypoints) - i,
+						Price:         pricePtr,
+						IsCustom:      false,
+						IsPassThrough: routeWaypoint.IsPassThrough,
+					}
 
-				if err := s.tripRepo.CreateWaypoint(tripWaypoint); err != nil {
-					return nil, err
+					if err := trips.CreateWaypoint(tripWaypoint); err != nil {
+						return err
+					}
+				}
+			} else {
+				for _, routeWaypoint := range waypoints {
+					tripWaypoint := &models.TripWaypoint{
+						TripID:        trip.ID,
+						LocationID:    routeWaypoint.LocationID,
+						Order:         routeWaypoint.Order,
+						Price:         routeWaypoint.Price,
+						IsCustom:      false,
+						IsPassThrough: routeWaypoint.IsPassThrough,
+					}
+
+					if err := trips.CreateWaypoint(tripWaypoint); err != nil {
+						return err
+					}
 				}
 			}
 		}
-	}
 
-	// Return the complete trip with relationships but without route waypoints
-	createdTrip, err := s.tripRepo.GetByIDWithRelations(trip.ID)
+		// Return the complete trip with relationships but without route waypoints.
+		createdTrip, err = trips.GetByIDWithRelations(trip.ID)
+		if err != nil {
+			return err
+		}
+		createdTrip.Route.Waypoints = nil
+		adjustRouteForReversed(createdTrip)
+
+		if logSvc := s.lifecycleLogService(tx); logSvc != nil {
+			tripLogID, _ := logSvc.LogTripUpdate(createdTrip, "created")
+			for _, wp := range createdTrip.Waypoints {
+				_ = logSvc.LogWaypointUpdate(&wp, createdTrip.ID, "created", tripLogID)
+			}
+		}
+
+		return (canonicalTripEventEnqueuer{}).Enqueue(tx.Outbox(), "created", *createdTrip)
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	createdTrip.Route.Waypoints = nil
-	// If reversed, swap route origin/destination for response consistency
-	adjustRouteForReversed(createdTrip)
-
-	// Log trip creation
-	if s.tripLogService != nil {
-		tripLogID, _ := s.tripLogService.LogTripUpdate(createdTrip, "created")
-		// Log waypoint creations, using the trip log ID we just created
-		for _, wp := range createdTrip.Waypoints {
-			_ = s.tripLogService.LogWaypointUpdate(&wp, createdTrip.ID, "created", tripLogID)
-		}
 	}
 
 	// Publish event to RabbitMQ fanout exchange
@@ -499,85 +526,90 @@ func (s *TripService) UpdateTripProgress(id int64, update *models.TripProgressUp
 		updates["completion_time"] = *update.CompletionTime
 	}
 
-	if len(updates) > 0 {
-		if err := s.tripRepo.UpdateProgress(id, updates); err != nil {
-			return nil, err
-		}
+	// Determine event name (use 'cancelled' when status becomes CANCELLED)
+	eventName := "updated"
+	if update.Status != nil && *update.Status == "CANCELLED" {
+		eventName = "cancelled"
 	}
 
-	// Update waypoint progress
-	if len(update.WaypointUpdates) > 0 {
-		for _, waypointUpdate := range update.WaypointUpdates {
-			waypointUpdates := make(map[string]interface{})
-			if waypointUpdate.RemainingTime != nil {
-				waypointUpdates["remaining_time"] = *waypointUpdate.RemainingTime
-			}
-			if waypointUpdate.RemainingDistance != nil {
-				waypointUpdates["remaining_distance"] = *waypointUpdate.RemainingDistance
-			}
-			waypointUpdates["updated_at"] = time.Now()
+	var updatedTrip *models.Trip
 
-			if err := s.tripRepo.UpdateWaypointProgress(waypointUpdate.WaypointID, waypointUpdates); err != nil {
-				return nil, err
+	err = s.withLifecycleWrite(func(tx TripWriteTx) error {
+		trips := tx.Trips()
+
+		if len(updates) > 0 {
+			if err := trips.UpdateProgress(id, updates); err != nil {
+				return err
 			}
 		}
-	}
 
-	// Mark waypoint as passed if provided
-	if update.PassedWaypointID != nil {
-		timestamp := time.Now().Unix()
-		if err := s.tripRepo.MarkWaypointPassed(*update.PassedWaypointID, timestamp); err != nil {
-			return nil, err
-		}
-	}
-
-	// Automatically update waypoint progress for IN_PROGRESS trips
-	if trip.Status == "IN_PROGRESS" {
-		if err := s.updateWaypointProgress(id); err != nil {
-			log.Printf("[UpdateTripProgress] Failed to update waypoint progress: %v", err)
-			// Don't fail the entire update, just log the error
-		}
-	}
-
-	updatedTrip, err := s.tripRepo.GetByIDWithRelations(id)
-	if err != nil {
-		return nil, err
-	}
-
-	updatedTrip.Route.Waypoints = nil
-	// If reversed, swap route origin/destination for response consistency
-	adjustRouteForReversed(updatedTrip)
-
-	// Log trip update
-	if s.tripLogService != nil {
-		tripLogID, _ := s.tripLogService.LogTripUpdate(updatedTrip, "updated")
-		// Log waypoint updates if any were provided
+		// Update waypoint progress
 		if len(update.WaypointUpdates) > 0 {
-			for _, wpUpdate := range update.WaypointUpdates {
-				// Find the waypoint in the updated trip
+			for _, waypointUpdate := range update.WaypointUpdates {
+				waypointUpdates := make(map[string]interface{})
+				if waypointUpdate.RemainingTime != nil {
+					waypointUpdates["remaining_time"] = *waypointUpdate.RemainingTime
+				}
+				if waypointUpdate.RemainingDistance != nil {
+					waypointUpdates["remaining_distance"] = *waypointUpdate.RemainingDistance
+				}
+				waypointUpdates["updated_at"] = time.Now()
+
+				if err := trips.UpdateWaypointProgress(waypointUpdate.WaypointID, waypointUpdates); err != nil {
+					return err
+				}
+			}
+		}
+
+		// Mark waypoint as passed if provided
+		if update.PassedWaypointID != nil {
+			timestamp := time.Now().Unix()
+			if err := trips.MarkWaypointPassed(*update.PassedWaypointID, timestamp); err != nil {
+				return err
+			}
+		}
+
+		// Automatically update waypoint progress for IN_PROGRESS trips
+		if trip.Status == "IN_PROGRESS" {
+			if err := updateWaypointProgressWithRepo(trips, id); err != nil {
+				log.Printf("[UpdateTripProgress] Failed to update waypoint progress: %v", err)
+				// Don't fail the entire update, just log the error
+			}
+		}
+
+		updatedTrip, err = trips.GetByIDWithRelations(id)
+		if err != nil {
+			return err
+		}
+		updatedTrip.Route.Waypoints = nil
+		adjustRouteForReversed(updatedTrip)
+
+		if logSvc := s.lifecycleLogService(tx); logSvc != nil {
+			tripLogID, _ := logSvc.LogTripUpdate(updatedTrip, "updated")
+			if len(update.WaypointUpdates) > 0 {
+				for _, wpUpdate := range update.WaypointUpdates {
+					for _, wp := range updatedTrip.Waypoints {
+						if wp.ID == wpUpdate.WaypointID {
+							_ = logSvc.LogWaypointUpdate(&wp, updatedTrip.ID, "updated", tripLogID)
+							break
+						}
+					}
+				}
+			}
+			if update.PassedWaypointID != nil {
 				for _, wp := range updatedTrip.Waypoints {
-					if wp.ID == wpUpdate.WaypointID {
-						_ = s.tripLogService.LogWaypointUpdate(&wp, updatedTrip.ID, "updated", tripLogID)
+					if wp.ID == *update.PassedWaypointID {
+						_ = logSvc.LogWaypointUpdate(&wp, updatedTrip.ID, "passed", tripLogID)
 						break
 					}
 				}
 			}
 		}
-		// Log passed waypoint if provided
-		if update.PassedWaypointID != nil {
-			for _, wp := range updatedTrip.Waypoints {
-				if wp.ID == *update.PassedWaypointID {
-					_ = s.tripLogService.LogWaypointUpdate(&wp, updatedTrip.ID, "passed", tripLogID)
-					break
-				}
-			}
-		}
-	}
 
-	// Determine event name (use 'cancelled' when status becomes CANCELLED)
-	eventName := "updated"
-	if update.Status != nil && *update.Status == "CANCELLED" {
-		eventName = "cancelled"
+		return (canonicalTripEventEnqueuer{}).Enqueue(tx.Outbox(), eventName, *updatedTrip)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Publish event to RabbitMQ
@@ -645,28 +677,35 @@ func (s *TripService) StartTrip(id int64) (*models.Trip, error) {
 		"updated_at": time.Now(),
 	}
 
-	if err := s.tripRepo.UpdateProgress(id, updates); err != nil {
-		return nil, err
-	}
+	var startedTrip *models.Trip
 
-	// Automatically update waypoint progress when trip starts
-	if err := s.updateWaypointProgress(id); err != nil {
-		log.Printf("[StartTrip] Failed to update waypoint progress: %v", err)
-		// Don't fail the entire operation, just log the error
-	}
+	err = s.withLifecycleWrite(func(tx TripWriteTx) error {
+		trips := tx.Trips()
+		if err := trips.UpdateProgress(id, updates); err != nil {
+			return err
+		}
 
-	startedTrip, err := s.tripRepo.GetByIDWithRelations(id)
+		// Automatically update waypoint progress when trip starts
+		if err := updateWaypointProgressWithRepo(trips, id); err != nil {
+			log.Printf("[StartTrip] Failed to update waypoint progress: %v", err)
+			// Don't fail the entire operation, just log the error
+		}
+
+		startedTrip, err = trips.GetByIDWithRelations(id)
+		if err != nil {
+			return err
+		}
+		startedTrip.Route.Waypoints = nil
+		adjustRouteForReversed(startedTrip)
+
+		if logSvc := s.lifecycleLogService(tx); logSvc != nil {
+			_, _ = logSvc.LogTripUpdate(startedTrip, "started")
+		}
+
+		return (canonicalTripEventEnqueuer{}).Enqueue(tx.Outbox(), "started", *startedTrip)
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	startedTrip.Route.Waypoints = nil
-	// If reversed, swap route origin/destination for response consistency
-	adjustRouteForReversed(startedTrip)
-
-	// Log trip start
-	if s.tripLogService != nil {
-		_, _ = s.tripLogService.LogTripUpdate(startedTrip, "started")
 	}
 
 	// Publish event to RabbitMQ fanout exchange
@@ -717,22 +756,29 @@ func (s *TripService) CompleteTrip(id int64) (*models.Trip, error) {
 		"updated_at":      time.Now(),
 	}
 
-	if err := s.tripRepo.UpdateProgress(id, updates); err != nil {
-		return nil, err
-	}
+	var completedTrip *models.Trip
 
-	completedTrip, err := s.tripRepo.GetByIDWithRelations(id)
+	err = s.withLifecycleWrite(func(tx TripWriteTx) error {
+		trips := tx.Trips()
+		if err := trips.UpdateProgress(id, updates); err != nil {
+			return err
+		}
+
+		completedTrip, err = trips.GetByIDWithRelations(id)
+		if err != nil {
+			return err
+		}
+		completedTrip.Route.Waypoints = nil
+		adjustRouteForReversed(completedTrip)
+
+		if logSvc := s.lifecycleLogService(tx); logSvc != nil {
+			_, _ = logSvc.LogTripUpdate(completedTrip, "completed")
+		}
+
+		return (canonicalTripEventEnqueuer{}).Enqueue(tx.Outbox(), "completed", *completedTrip)
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	completedTrip.Route.Waypoints = nil
-	// If reversed, swap route origin/destination for response consistency
-	adjustRouteForReversed(completedTrip)
-
-	// Log trip completion
-	if s.tripLogService != nil {
-		_, _ = s.tripLogService.LogTripUpdate(completedTrip, "completed")
 	}
 
 	// Publish event to RabbitMQ fanout exchange
@@ -1054,6 +1100,17 @@ func (s *TripService) UpdateTripFromNavigaEvent(evt models.NavigaTripUpdateEvent
 		}
 	}
 
+	// Canonical navigation completion carries no waypoint progress, so record
+	// its completion time here. The waypoint-specific path below can refine it
+	// when an ARRIVED timestamp is present.
+	if mappedStatus == "COMPLETED" {
+		if evt.Trip.CompletedAt != nil && !evt.Trip.CompletedAt.IsZero() {
+			updates["completion_time"] = evt.Trip.CompletedAt.Unix()
+		} else if !evt.Timestamp.IsZero() {
+			updates["completion_time"] = evt.Timestamp.Unix()
+		}
+	}
+
 	// Current location updates (convert m/s to km/h for speed)
 	if evt.Trip.CurrentLocation != nil {
 		spdKmh := evt.Trip.CurrentLocation.Speed * 3.6
@@ -1354,23 +1411,28 @@ func (s *TripService) DeleteTrip(id int64) error {
 			"updated_at": time.Now(),
 		}
 
-		if err := s.tripRepo.UpdateProgress(id, updates); err != nil {
-			return err
-		}
+		var updatedTrip *models.Trip
+		err = s.withLifecycleWrite(func(tx TripWriteTx) error {
+			trips := tx.Trips()
+			if err := trips.UpdateProgress(id, updates); err != nil {
+				return err
+			}
 
-		// Get the updated trip for events
-		updatedTrip, err := s.tripRepo.GetByIDWithRelations(id)
+			updatedTrip, err = trips.GetByIDWithRelations(id)
+			if err != nil {
+				return err
+			}
+			updatedTrip.Route.Waypoints = nil
+			adjustRouteForReversed(updatedTrip)
+
+			if logSvc := s.lifecycleLogService(tx); logSvc != nil {
+				_, _ = logSvc.LogTripUpdate(updatedTrip, "cancelled")
+			}
+
+			return (canonicalTripEventEnqueuer{}).Enqueue(tx.Outbox(), "cancelled", *updatedTrip)
+		})
 		if err != nil {
 			return err
-		}
-
-		updatedTrip.Route.Waypoints = nil
-		// If reversed, swap route origin/destination for response consistency
-		adjustRouteForReversed(updatedTrip)
-
-		// Log trip cancellation
-		if s.tripLogService != nil {
-			_, _ = s.tripLogService.LogTripUpdate(updatedTrip, "cancelled")
 		}
 
 		// Publish event to RabbitMQ fanout exchange
@@ -1404,25 +1466,32 @@ func (s *TripService) DeleteTrip(id int64) error {
 
 		return nil
 	} else if trip.Status == "CANCELLED" {
-		// Get trip with relations for logging before deletion
-		tripForLog, err := s.tripRepo.GetByIDWithRelations(id)
-		if err == nil && s.tripLogService != nil {
-			_, _ = s.tripLogService.LogTripUpdate(tripForLog, "deleted")
-		}
+		// Use the relation-loaded trip so both the fanout payload and the
+		// canonical fact retain vehicle/route data before the row is deleted.
+		var deletedPayload models.Trip = *trip
+		err = s.withLifecycleWrite(func(tx TripWriteTx) error {
+			trips := tx.Trips()
+			tripForLog, getErr := trips.GetByIDWithRelations(id)
+			if getErr == nil {
+				deletedPayload = *tripForLog
+				if logSvc := s.lifecycleLogService(tx); logSvc != nil {
+					_, _ = logSvc.LogTripUpdate(tripForLog, "deleted")
+				}
+			}
 
-		// Allow deletion of CANCELLED trips (second delete call)
-		if err := s.tripRepo.Delete(id); err != nil {
+			// Allow deletion of CANCELLED trips (second delete call)
+			if err := trips.Delete(id); err != nil {
+				return err
+			}
+
+			return (canonicalTripEventEnqueuer{}).Enqueue(tx.Outbox(), "deleted", deletedPayload)
+		})
+		if err != nil {
 			return err
 		}
 
-		// Publish event to RabbitMQ fanout exchange. Use the relation-loaded
-		// trip when available so adminaggregate's mapper can still consume it;
-		// the thin GetByID payload has no vehicle/route data.
+		// Legacy fanout remains best-effort during migration.
 		if s.rabbitMQService != nil && s.tripExchange != "" {
-			deletedPayload := *trip
-			if tripForLog != nil {
-				deletedPayload = *tripForLog
-			}
 			_ = s.rabbitMQService.PublishTripEventToExchange(s.tripExchange, "deleted", deletedPayload)
 		}
 
@@ -1682,59 +1751,68 @@ func (s *TripService) createAutoReturnTripFromCompleted(completedTrip *models.Tr
 		return nil, err
 	}
 
-	if err := s.tripRepo.Create(autoReturnTrip); err != nil {
-		return nil, err
-	}
-
 	waypoints := append([]models.TripWaypoint(nil), completedTrip.Waypoints...)
 	sort.Slice(waypoints, func(i, j int) bool {
 		return waypoints[i].Order < waypoints[j].Order
 	})
 
-	totalPrice := *completedTrip.Price
-	for i := len(waypoints) - 1; i >= 0; i-- {
-		source := waypoints[i]
-		var pricePtr *float64
-		if source.IsPassThrough || source.Price == nil {
-			pricePtr = nil
-		} else {
-			reversedPrice := totalPrice - *source.Price
-			if reversedPrice <= 0 {
-				min := 0.01
-				pricePtr = &min
+	var createdTrip *models.Trip
+	var err error
+	err = s.withLifecycleWrite(func(tx TripWriteTx) error {
+		trips := tx.Trips()
+		if err := trips.Create(autoReturnTrip); err != nil {
+			return err
+		}
+
+		totalPrice := *completedTrip.Price
+		for i := len(waypoints) - 1; i >= 0; i-- {
+			source := waypoints[i]
+			var pricePtr *float64
+			if source.IsPassThrough || source.Price == nil {
+				pricePtr = nil
 			} else {
-				priceCopy := reversedPrice
-				pricePtr = &priceCopy
+				reversedPrice := totalPrice - *source.Price
+				if reversedPrice <= 0 {
+					min := 0.01
+					pricePtr = &min
+				} else {
+					priceCopy := reversedPrice
+					pricePtr = &priceCopy
+				}
+			}
+
+			newWaypoint := &models.TripWaypoint{
+				TripID:        autoReturnTrip.ID,
+				LocationID:    source.LocationID,
+				Order:         len(waypoints) - i,
+				Price:         pricePtr,
+				IsPassThrough: source.IsPassThrough,
+				IsCustom:      source.IsCustom,
+			}
+
+			if err := trips.CreateWaypoint(newWaypoint); err != nil {
+				return err
 			}
 		}
 
-		newWaypoint := &models.TripWaypoint{
-			TripID:        autoReturnTrip.ID,
-			LocationID:    source.LocationID,
-			Order:         len(waypoints) - i,
-			Price:         pricePtr,
-			IsPassThrough: source.IsPassThrough,
-			IsCustom:      source.IsCustom,
+		createdTrip, err = trips.GetByIDWithRelations(autoReturnTrip.ID)
+		if err != nil {
+			return err
+		}
+		createdTrip.Route.Waypoints = nil
+		adjustRouteForReversed(createdTrip)
+
+		if logSvc := s.lifecycleLogService(tx); logSvc != nil {
+			tripLogID, _ := logSvc.LogTripUpdate(createdTrip, "created")
+			for _, wp := range createdTrip.Waypoints {
+				_ = logSvc.LogWaypointUpdate(&wp, createdTrip.ID, "created", tripLogID)
+			}
 		}
 
-		if err := s.tripRepo.CreateWaypoint(newWaypoint); err != nil {
-			return nil, err
-		}
-	}
-
-	createdTrip, err := s.tripRepo.GetByIDWithRelations(autoReturnTrip.ID)
+		return (canonicalTripEventEnqueuer{}).Enqueue(tx.Outbox(), "created", *createdTrip)
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	createdTrip.Route.Waypoints = nil
-	adjustRouteForReversed(createdTrip)
-
-	if s.tripLogService != nil {
-		tripLogID, _ := s.tripLogService.LogTripUpdate(createdTrip, "created")
-		for _, wp := range createdTrip.Waypoints {
-			_ = s.tripLogService.LogWaypointUpdate(&wp, createdTrip.ID, "created", tripLogID)
-		}
 	}
 
 	if s.rabbitMQService != nil && s.tripExchange != "" {
@@ -1761,8 +1839,12 @@ func (s *TripService) createAutoReturnTripFromCompleted(completedTrip *models.Tr
 // updateWaypointProgress automatically manages waypoint progress based on order
 // Marks the first non-passed waypoint as is_next and clears is_next for others
 func (s *TripService) updateWaypointProgress(tripID int64) error {
+	return updateWaypointProgressWithRepo(s.tripRepo, tripID)
+}
+
+func updateWaypointProgressWithRepo(repo repository.TripRepository, tripID int64) error {
 	// Get trip with waypoints
-	trip, err := s.tripRepo.GetByIDWithRelations(tripID)
+	trip, err := repo.GetByIDWithRelations(tripID)
 	if err != nil {
 		return fmt.Errorf("failed to get trip with waypoints: %w", err)
 	}
@@ -1793,7 +1875,7 @@ func (s *TripService) updateWaypointProgress(tripID int64) error {
 			"updated_at": time.Now(),
 		}
 
-		if err := s.tripRepo.UpdateWaypointProgress(wp.ID, updates); err != nil {
+		if err := repo.UpdateWaypointProgress(wp.ID, updates); err != nil {
 			log.Printf("[updateWaypointProgress] Failed to update waypoint %d: %v", wp.ID, err)
 			return fmt.Errorf("failed to update waypoint %d: %w", wp.ID, err)
 		}

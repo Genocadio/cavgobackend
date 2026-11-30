@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gocavgo.com/contracts/events/booking.confirmed.v1.schema.json",
+  "title": "booking.confirmed v1",
+  "description": "Authoritative booking lifecycle fact. Owner: cavgobooking.",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "occurred_at", "recorded_at", "source_service", "data"],
+  "properties": {
+    "event_type": { "const": "booking.confirmed.v1" },
+    "data": {
+      "type": "object",
+      "required": ["booking_id", "trip_id", "status"],
+      "properties": {
+        "booking_id": { "type": "string" },
+        "trip_id": { "type": ["string", "null"] },
+        "status": { "type": "string" },
+        "passenger_id": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    }
+  }
+}

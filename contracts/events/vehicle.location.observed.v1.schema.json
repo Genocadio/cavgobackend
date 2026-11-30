@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gocavgo.com/contracts/events/vehicle.location.observed.v1.schema.json",
+  "title": "vehicle.location.observed v1",
+  "type": "object",
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "occurred_at",
+    "recorded_at",
+    "source_service",
+    "data"
+  ],
+  "properties": {
+    "event_type": { "const": "vehicle.location.observed.v1" },
+    "data": {
+      "type": "object",
+      "required": ["car_id", "latitude", "longitude"],
+      "properties": {
+        "car_id": { "type": "string" },
+        "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+        "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+        "speed_mps": { "type": ["number", "null"], "minimum": 0 },
+        "accuracy_m": { "type": ["number", "null"], "minimum": 0 },
+        "bearing_deg": { "type": ["number", "null"], "minimum": 0, "maximum": 360 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

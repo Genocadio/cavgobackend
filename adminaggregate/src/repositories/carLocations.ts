@@ -1,5 +1,6 @@
+import { desc, eq } from "drizzle-orm";
 import { db } from "../db/client";
-import { carLocations } from "../db/schema";
+import { carLocations, cars } from "../db/schema";
 
 export interface CarLocationData {
   carId: string;
@@ -25,4 +26,28 @@ export async function createCarLocation(location: CarLocationData): Promise<void
   });
 }
 
+/**
+ * DB-backed latest observation for a car. Both the history table and the
+ * `cars.current_location` projection participate: the Naviga trip handler used
+ * to write only the projection, so either can be ahead of the other.
+ */
+export async function getLatestLocationTimestampMs(carId: string): Promise<number | null> {
+  const [latestHistory] = await db
+    .select({ timestamp: carLocations.timestamp })
+    .from(carLocations)
+    .where(eq(carLocations.carId, carId))
+    .orderBy(desc(carLocations.timestamp))
+    .limit(1);
+  const [car] = await db
+    .select({ timestamp: cars.currentLocationTimestamp })
+    .from(cars)
+    .where(eq(cars.id, carId))
+    .limit(1);
 
+  const candidates = [
+    latestHistory?.timestamp?.getTime(),
+    car?.timestamp?.getTime(),
+  ].filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+
+  return candidates.length > 0 ? Math.max(...candidates) : null;
+}

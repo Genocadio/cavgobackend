@@ -773,3 +773,25 @@ export interface CompanyPackageActivity {
   packages: CompanyPackage[];
   groups: PackageActivityGroup[];
 }
+
+/** Shared envelope for canonical CavGo domain events. */
+export interface CanonicalEventEnvelope<TData = Record<string, unknown>> {
+  event_id: string;
+  event_type: string;
+  schema_version: string;
+  occurred_at: string;
+  recorded_at: string;
+  source_service: string;
+  correlation_id?: string | null;
+  data: TData;
+}
+
+/** vehicle.location.observed.v1 contract. Units are explicit. */
+export interface VehicleLocationObservedData {
+  car_id: string;
+  latitude: number;
+  longitude: number;
+  speed_mps?: number | null;
+  accuracy_m?: number | null;
+  bearing_deg?: number | null;
+}

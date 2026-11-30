@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -12,6 +13,7 @@ type Config struct {
 	VehicleServiceURL string
 	// Add RabbitMQ config
 	RabbitMQ          RabbitMQConfig
+	Outbox            OutboxConfig
 	StoreLogs         bool
 	TripUpdateBaseURL string
 	// Search configuration (Meilisearch-backed search, optional)
@@ -24,6 +26,14 @@ type MeiliConfig struct {
 	URL           string
 	APIKey        string
 	SearchTimeout time.Duration // per-request timeout for Meilisearch search calls
+}
+
+type OutboxConfig struct {
+	Enabled      bool
+	PollInterval time.Duration
+	BatchSize    int
+	MaxAttempts  int
+	WorkerID     string
 }
 
 type EurekaConfig struct {
@@ -64,6 +74,13 @@ func Load() *Config {
 			Exchange:         getEnv("RABBITMQ_EXCHANGE", "bookings.fanout"),
 			SnapshotExchange: getEnv("SNAPSHOT_EXCHANGE", "bookingservice.trip.snapshot"),
 		},
+		Outbox: OutboxConfig{
+			Enabled:      getEnv("OUTBOX_ENABLED", "true") == "true",
+			PollInterval: getEnvDuration("OUTBOX_POLL_INTERVAL", time.Second),
+			BatchSize:    getEnvInt("OUTBOX_BATCH_SIZE", 100),
+			MaxAttempts:  getEnvInt("OUTBOX_MAX_ATTEMPTS", 3),
+			WorkerID:     outboxWorkerID(),
+		},
 		StoreLogs:         getEnv("STORE_LOGS", "false") == "true",
 		TripUpdateBaseURL: getEnv("TRIP_UPDATE_BASE_URL", ""),
 		Meilisearch: MeiliConfig{
@@ -90,4 +107,23 @@ func getEnvDuration(key string, defaultValue time.Duration) time.Duration {
 		}
 	}
 	return defaultValue
+}
+
+func getEnvInt(key string, defaultValue int) int {
+	if value := os.Getenv(key); value != "" {
+		if parsed, err := strconv.Atoi(value); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return defaultValue
+}
+
+func outboxWorkerID() string {
+	if configured := getEnv("OUTBOX_WORKER_ID", ""); configured != "" {
+		return configured
+	}
+	if hostname, err := os.Hostname(); err == nil && hostname != "" {
+		return hostname
+	}
+	return "cavgotrips"
 }

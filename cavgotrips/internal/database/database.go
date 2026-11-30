@@ -26,6 +26,8 @@ func Initialize(databaseURL string) (*gorm.DB, error) {
 		&models.MainHash{},
 		&models.TripLog{},
 		&models.TripWaypointLog{},
+		&models.ProcessedEvent{},
+		&models.OutboxEvent{},
 	)
 	if err != nil {
 		return nil, err

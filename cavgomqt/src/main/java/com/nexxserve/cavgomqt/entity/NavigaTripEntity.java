@@ -15,7 +15,8 @@ import java.time.LocalDateTime;
 @Entity
 @Table(name = "naviga_trips", indexes = {
     @Index(name = "idx_car_id", columnList = "car_id"),
-    @Index(name = "idx_trip_id", columnList = "trip_id")
+    @Index(name = "idx_trip_id", columnList = "trip_id"),
+    @Index(name = "idx_naviga_lease_expires_at", columnList = "lease_expires_at")
 })
 @Getter
 @Setter
@@ -39,6 +40,14 @@ public class NavigaTripEntity {
     @Column(name = "updated_at", nullable = false)
     private LocalDateTime updatedAt;
 
+    /** Last GPS call accepted by Naviga; null only for rows created before leases existed. */
+    @Column(name = "last_seen_at")
+    private LocalDateTime lastSeenAt;
+
+    /** Registration is reusable until this instant; stale rows are cleaned up lazily/periodically. */
+    @Column(name = "lease_expires_at")
+    private LocalDateTime leaseExpiresAt;
+
     @PrePersist
     protected void onCreate() {
         if (createdAt == null) {
@@ -46,6 +55,9 @@ public class NavigaTripEntity {
         }
         if (updatedAt == null) {
             updatedAt = LocalDateTime.now();
+        }
+        if (lastSeenAt == null) {
+            lastSeenAt = LocalDateTime.now();
         }
     }
 
@@ -62,6 +74,8 @@ public class NavigaTripEntity {
                 ", carId='" + carId + '\'' +
                 ", createdAt=" + createdAt +
                 ", updatedAt=" + updatedAt +
+                ", lastSeenAt=" + lastSeenAt +
+                ", leaseExpiresAt=" + leaseExpiresAt +
                 '}';
     }
 }

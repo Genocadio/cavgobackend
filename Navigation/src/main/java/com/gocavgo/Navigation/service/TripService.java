@@ -566,14 +566,14 @@ public class TripService {
             }
             tripRepository.save(trip);
 
-            // Publish trip update on completion
             if (status == TripStatus.COMPLETED) {
-                try {
-                    TripResponse tripResponse = getTripById(trip.getId(), false);
-                    tripEventPublisher.publishTripUpdate(tripResponse);
-                } catch (Exception e) {
-                    log.error("Failed to publish trip completion event for tripId: {}", trip.getId(), e);
-                }
+                TripResponse tripResponse = getTripById(trip.getId(), false);
+                // Best-effort legacy fanout for consumers still migrating off cavgomqt.
+                // publishTripUpdate swallows broker failures by design.
+                tripEventPublisher.publishTripUpdate(tripResponse);
+                // Record the canonical completion in this same transaction. Do not swallow
+                // outbox failures: the status change must roll back with the insert.
+                tripEventPublisher.recordTripCompleted(tripResponse);
             }
         }
     }

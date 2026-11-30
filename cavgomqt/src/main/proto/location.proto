@@ -16,4 +16,7 @@ message LocationBatch {
   string vehicleId = 1;
   string plate = 2;       // Vehicle license plate
   repeated LocationPoint points = 3;
+  // Logged-in user attached to this batch. This replaces the old
+  // users/{userId}/location/update JSON topic. Empty when signed out.
+  optional string user_id = 4;
 }

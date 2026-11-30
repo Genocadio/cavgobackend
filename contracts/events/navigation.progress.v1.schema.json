@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gocavgo.com/contracts/events/navigation.progress.v1.schema.json",
+  "title": "navigation.progress v1",
+  "description": "Navigation-derived progress fact. Owner: Navigation. This is not trip lifecycle truth.",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "occurred_at", "recorded_at", "source_service", "data"],
+  "properties": {
+    "event_type": { "const": "navigation.progress.v1" },
+    "data": {
+      "type": "object",
+      "required": ["trip_id", "car_id"],
+      "properties": {
+        "trip_id": { "type": "string" },
+        "car_id": { "type": "string" },
+        "status": { "type": "string" },
+        "current_location_speed_mps": { "type": ["number", "null"], "minimum": 0 },
+        "waypoint_progresses": { "type": "array", "items": { "type": "object" } }
+      },
+      "additionalProperties": false
+    }
+  }
+}

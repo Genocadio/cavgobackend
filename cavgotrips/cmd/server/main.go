@@ -39,6 +39,11 @@ func main() {
 	// Load configuration
 	cfg := config.Load()
 
+	var (
+		outboxRelay       *service.OutboxRelay
+		outboxRelayCancel context.CancelFunc
+	)
+
 	// Initialize database
 	db, err := database.Initialize(cfg.DatabaseURL)
 	if err != nil {
@@ -49,6 +54,8 @@ func main() {
 	locationRepo := repository.NewLocationRepository(db)
 	routeRepo := repository.NewRouteRepository(db)
 	tripRepo := repository.NewTripRepository(db)
+	processedEventRepo := repository.NewProcessedEventRepository(db)
+	outboxRepo := repository.NewOutboxRepository(db)
 
 	// Setup RabbitMQ
 	var rabbitMQService *service.RabbitMQService
@@ -62,11 +69,43 @@ func main() {
 		log.Fatalf("Failed to connect to RabbitMQ: %v", err)
 	}
 	defer rabbitMQService.Close()
+	rabbitMQService.SetProcessedEventRepository(processedEventRepo)
+
+	// The relay must never mark a row published without a broker accept.
+	if cfg.Outbox.Enabled {
+		if err := rabbitMQService.EnablePublisherConfirms(); err != nil {
+			log.Fatalf("Failed to enable canonical publisher confirms: %v", err)
+		}
+	}
 
 	// Setup fanout exchange for trip service events
 	tripExchangeName := "tripservice.trips.updates"
 	if err := rabbitMQService.DeclareFanoutExchange(tripExchangeName, ""); err != nil {
 		log.Printf("Failed to declare trip fanout exchange: %v", err)
+	}
+
+	// Canonical domain-event backbone. Trip facts reach this exchange only
+	// through the outbox relay; legacy fanout remains best-effort.
+	if err := rabbitMQService.DeclareCanonicalExchange(); err != nil {
+		log.Printf("Failed to declare canonical events exchange: %v", err)
+	}
+
+	if cfg.Outbox.Enabled {
+		outboxRelay = service.NewOutboxRelay(outboxRepo, rabbitMQService, service.OutboxRelayConfig{
+			Enabled:      cfg.Outbox.Enabled,
+			PollInterval: cfg.Outbox.PollInterval,
+			BatchSize:    cfg.Outbox.BatchSize,
+			MaxAttempts:  cfg.Outbox.MaxAttempts,
+			WorkerID:     cfg.Outbox.WorkerID,
+		})
+		relayCtx, cancel := context.WithCancel(context.Background())
+		outboxRelayCancel = cancel
+		go func() {
+			if err := outboxRelay.Run(relayCtx); err != nil && err != context.Canceled {
+				log.Printf("[Outbox] Relay stopped: %v", err)
+			}
+		}()
+		log.Printf("[Outbox] Relay started (worker=%s, interval=%s, batch=%d)", cfg.Outbox.WorkerID, cfg.Outbox.PollInterval, cfg.Outbox.BatchSize)
 	}
 
 	// Initialize SSE session repository
@@ -104,6 +143,7 @@ func main() {
 	locationService := service.NewLocationService(locationRepo, changeTrackingService)
 	routeService := service.NewRouteService(routeRepo, changeTrackingService)
 	tripService := service.NewTripService(tripRepo, routeRepo, locationRepo, cfg.VehicleServiceURL, rabbitMQService, sseService, sessionService, tripLogService, tripUpdateScheduler, tripUpdatePoster)
+	tripService.SetLifecycleWriter(service.NewGormLifecycleWriter(db, outboxRepo, cfg.StoreLogs))
 
 	// Initialize search manager (Meilisearch with transparent fallback to SQL)
 	searchManager, err := search.NewManager(
@@ -172,34 +212,68 @@ func main() {
 		log.Printf("[TripSnapshot] ✅ Snapshot consumer successfully started and listening")
 	}()
 
-	// Listen to Naviga trip updates from fanout exchange cavgomqt.trip.updates
-	go func() {
-		exchangeName := "cavgomqt.trip.updates"
-		queueName := "cavgotrips.trip-updates"
+	// Navigation owns navigation progress/completion facts. cavgotrips consumes
+	// the canonical completion event directly instead of the derived
+	// cavgomqt.trip.updates fanout, which caused a completion -> auto-return loop.
+	const navigationCompletionQueue = "cavgotrips.navigation-completions"
+	const navigationCompletionConsumer = "cavgotrips.navigation-completions"
 
-		if err := rabbitMQService.DeclareFanoutExchange(exchangeName, queueName); err != nil {
-			log.Printf("[Trip Fanout] Failed to setup exchange: %v", err)
-			return
-		}
-		err := rabbitMQService.ListenFanoutQueue(queueName, func(body []byte) {
-			// Log raw payload as received from RabbitMQ for traceability
-			log.Printf("[Trip Fanout] Raw message: %s", string(body))
-			var evt models.NavigaTripUpdateEvent
-			if err := json.Unmarshal(body, &evt); err != nil {
-				log.Printf("[Trip Fanout] Unmarshal error: %v body=%s", err, string(body))
-				return
+	// A worker that crashed mid-handler would otherwise leave an in-flight
+	// claim that blocks redelivery forever. Release those before consuming.
+	if err := rabbitMQService.ReleaseStaleCanonicalClaims(
+		navigationCompletionConsumer,
+		time.Now().UTC().Add(-service.CanonicalClaimStaleAfter),
+	); err != nil {
+		log.Printf("[Canonical] Failed to release stale dedupe claims: %v", err)
+	}
+
+	if err := rabbitMQService.DeclareCanonicalQueueBinding(
+		navigationCompletionQueue,
+		"cavgo.navigation.v1.trip.completed",
+	); err != nil {
+		log.Printf("[Canonical] Failed to setup navigation completion queue: %v", err)
+	} else {
+		// Only remove the derived-event queue after the canonical consumer is
+		// bound, so a completion cannot be lost between the two steps.
+		rabbitMQService.RemoveLegacyNavigaTripConsumer()
+		go func() {
+			// Manual ACK + bounded retry + DLQ; the in-memory dedupe map is no
+			// longer part of this path.
+			err := rabbitMQService.ConsumeReliable(navigationCompletionQueue, func(body []byte) error {
+				log.Printf("[Canonical] Navigation completion: %s", string(body))
+				if err := service.ValidateCanonicalEnvelopeJSON(body, service.CanonicalNavigationCompletionEventType); err != nil {
+					return fmt.Errorf("invalid canonical envelope: %w", err)
+				}
+
+				var evt models.CanonicalNavigationCompletionEvent
+				if err := json.Unmarshal(body, &evt); err != nil {
+					return fmt.Errorf("unmarshal navigation completion: %w", err)
+				}
+				if evt.EventType != service.CanonicalNavigationCompletionEventType {
+					return fmt.Errorf("unexpected canonical event type %q", evt.EventType)
+				}
+
+				navigaEvent, err := evt.ToNavigaTripUpdateEvent()
+				if err != nil {
+					return fmt.Errorf("invalid navigation completion: %w", err)
+				}
+
+				_, err = rabbitMQService.ProcessCanonicalOnce(navigationCompletionConsumer, evt.EventID, func() error {
+					if _, err := tripService.UpdateTripFromNavigaEvent(*navigaEvent); err != nil {
+						return fmt.Errorf("apply completion for trip %d: %w", navigaEvent.Trip.ID, err)
+					}
+					return nil
+				})
+				if err != nil {
+					return fmt.Errorf("dedupe/process navigation completion: %w", err)
+				}
+				return nil
+			})
+			if err != nil {
+				log.Printf("[Canonical] Failed to start navigation completion consumer: %v", err)
 			}
-			if pretty, err := json.MarshalIndent(evt, "", "  "); err == nil {
-				log.Printf("[Trip Fanout] Parsed event: %s", string(pretty))
-			}
-			if _, err := tripService.UpdateTripFromNavigaEvent(evt); err != nil {
-				log.Printf("[Trip Fanout] Failed to apply update for trip %d: %v", evt.Trip.ID, err)
-			}
-		})
-		if err != nil {
-			log.Printf("[Trip Fanout] Failed to start consumer: %v", err)
-		}
-	}()
+		}()
+	}
 
 	// Initialize Eureka service
 	eurekaService := service.NewEurekaService(cfg)
@@ -244,6 +318,12 @@ func main() {
 	<-quit
 
 	log.Println("Shutting down server...")
+	if outboxRelayCancel != nil {
+		outboxRelayCancel()
+	}
+	if outboxRelay != nil {
+		outboxRelay.Shutdown()
+	}
 	eurekaService.StopHeartbeat()
 	eurekaService.StopRegistrationVerifier()
 

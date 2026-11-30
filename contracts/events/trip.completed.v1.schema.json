@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gocavgo.com/contracts/events/trip.completed.v1.schema.json",
+  "title": "trip.completed v1",
+  "description": "Authoritative trip completion fact. Owner: cavgotrips.",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "occurred_at", "recorded_at", "source_service", "data"],
+  "properties": {
+    "event_type": { "const": "trip.completed.v1" },
+    "data": {
+      "type": "object",
+      "required": ["trip_id", "car_id", "driver_id", "status"],
+      "properties": {
+        "trip_id": { "type": "string" },
+        "car_id": { "type": "string" },
+        "driver_id": { "type": ["string", "null"] },
+        "status": { "type": "string" },
+        "completed_at": { "type": ["string", "null"], "format": "date-time" },
+        "origin": { "type": "object" },
+        "destination": { "type": "object" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

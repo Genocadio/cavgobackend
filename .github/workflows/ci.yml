@@ -23,6 +23,7 @@ jobs:
       navigation: ${{ steps.filter.outputs.navigation }}
       adminaggregate: ${{ steps.filter.outputs.adminaggregate }}
       ikuriye: ${{ steps.filter.outputs.ikuriye }}
+      contracts: ${{ steps.filter.outputs.contracts }}
       has_changes: ${{ steps.filter.outputs.has_changes }}
     steps:
       - name: Checkout code
@@ -46,6 +47,7 @@ jobs:
             echo "navigation=true" >> "$GITHUB_OUTPUT"
             echo "adminaggregate=true" >> "$GITHUB_OUTPUT"
             echo "ikuriye=true" >> "$GITHUB_OUTPUT"
+            echo "contracts=true" >> "$GITHUB_OUTPUT"
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -55,11 +57,14 @@ jobs:
           detect() {
             local path=$1
             local name=$2
+            local track=${3:-true}
             if git diff --quiet HEAD^ HEAD -- "$path" 2>/dev/null; then
               echo "$name=false" >> "$GITHUB_OUTPUT"
             else
               echo "$name=true" >> "$GITHUB_OUTPUT"
-              any_changed=true
+              if [ "$track" = "true" ]; then
+                any_changed=true
+              fi
             fi
           }
 
@@ -74,8 +79,27 @@ jobs:
           detect "Navigation" "navigation"
           detect "adminaggregate" "adminaggregate"
           detect "ikuriyebackend" "ikuriye"
+          # Contract-only changes run the validator below; they do not trigger
+          # service/Docker matrix builds via has_changes.
+          detect "contracts" "contracts" false
 
           echo "has_changes=$any_changed" >> "$GITHUB_OUTPUT"
+
+  # ── Canonical event contracts ────────────────────────────────────────
+  validate-contracts:
+    name: Validate canonical contracts
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.contracts == 'true' || github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Validate schemas, ownership and samples
+        run: node contracts/scripts/validate-contracts.js
+      - name: Run contract validator tests
+        run: node --test contracts/test/*.test.js
 
   # ── Java services (Spring Boot) ──────────────────────────────────────
   build-eureka:

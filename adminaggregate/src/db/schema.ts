@@ -6,6 +6,7 @@ import {
   numeric,
   pgEnum,
   pgTable,
+  primaryKey,
   serial,
   text,
   timestamp,
@@ -271,4 +272,21 @@ export const packageCarrierLegs = pgTable("package_carrier_legs", {
   fromStatus: text("from_status"),
   toStatus: text("to_status"),
 });
+
+/**
+ * Durable consumer-side idempotency ledger. A composite primary key makes
+ * "claim this event for this consumer" an atomic operation, so replicas cannot
+ * both apply the same delivery.
+ */
+export const processedEvents = pgTable(
+  "processed_events",
+  {
+    consumerName: text("consumer_name").notNull(),
+    eventId: text("event_id").notNull(),
+    processedAt: timestamp("processed_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    primaryKey: primaryKey({ columns: [table.consumerName, table.eventId] }),
+  })
+);
 

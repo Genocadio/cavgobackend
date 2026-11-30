@@ -21,6 +21,7 @@ public class VehicleLocationListener {
 
     private final VehicleRepository vehicleRepository;
     private final VehicleLocationRepository locationRepository;
+    private final VehicleLocationFreshnessGuard freshnessGuard;
 
     @RabbitListener(queues = RabbitMQConfig.VEHICLE_LOCATION_QUEUE)
     @Transactional
@@ -34,6 +35,8 @@ public class VehicleLocationListener {
             Vehicle vehicle = vehicleRepository.findById(vehicleId)
                     .orElseThrow(() -> new IllegalArgumentException(
                             "Vehicle not found with ID: " + message.getCarId()));
+
+            Long savedLocationTimestamp = null;
 
             // Process based on status
             if ("OFFLINE".equalsIgnoreCase(message.getStatus())) {
@@ -51,31 +54,54 @@ public class VehicleLocationListener {
                 
                 // Only save location if we have valid coordinates
                 if (message.getCurrentLatitude() != null && message.getCurrentLongitude() != null) {
-                    VehicleLocation location = new VehicleLocation();
-                    location.setVehicle(vehicle);
-                    location.setLatitude(message.getCurrentLatitude());
-                    location.setLongitude(message.getCurrentLongitude());
-                    
-                    // All optional fields - save null if not provided
-                    location.setSpeed(message.getCurrentSpeed());
-                    location.setAccuracy(message.getAccuracy());
-                    location.setBearing(message.getBearing());
-                    location.setTimestamp(message.getTimestamp());
-                    location.setRecordedAt(LocalDateTime.now());
-                    
-                    locationRepository.save(location);
-                    log.info("Saved location for vehicle {} with status {}: lat={}, lng={}, speed={}", 
-                            message.getCarId(),
-                            message.getStatus(),
-                            message.getCurrentLatitude(), 
-                            message.getCurrentLongitude(),
-                            message.getCurrentSpeed());
+                    Long timestampMs = message.getTimestamp();
+                    // Monotonic guard shared with the canonical path: a stale or
+                    // future-dated sample must not move the read model backwards.
+                    if (timestampMs == null || !freshnessGuard.isFresh(vehicleId, timestampMs)) {
+                        log.warn("Skipping stale/future legacy location for vehicle {}: timestamp={}",
+                                vehicleId, timestampMs);
+                    // Legacy and canonical representations of one observation must not
+                    // create two history rows during the migration window.
+                    } else if (locationRepository
+                            .existsByVehicleIdAndTimestampAndLatitudeAndLongitude(
+                                    vehicleId,
+                                    timestampMs,
+                                    message.getCurrentLatitude(),
+                                    message.getCurrentLongitude())) {
+                        log.debug("Skipping duplicate legacy location for vehicle {} at {}",
+                                vehicleId, timestampMs);
+                    } else {
+                        VehicleLocation location = new VehicleLocation();
+                        location.setVehicle(vehicle);
+                        location.setLatitude(message.getCurrentLatitude());
+                        location.setLongitude(message.getCurrentLongitude());
+
+                        // All optional fields - save null if not provided
+                        location.setSpeed(message.getCurrentSpeed());
+                        location.setAccuracy(message.getAccuracy());
+                        location.setBearing(message.getBearing());
+                        location.setTimestamp(timestampMs);
+                        location.setRecordedAt(LocalDateTime.now());
+
+                        locationRepository.save(location);
+                        savedLocationTimestamp = timestampMs;
+                        log.info("Saved location for vehicle {} with status {}: lat={}, lng={}, speed={}",
+                                message.getCarId(),
+                                message.getStatus(),
+                                message.getCurrentLatitude(),
+                                message.getCurrentLongitude(),
+                                message.getCurrentSpeed());
+                    }
                 }
 
                 // Update vehicle's last online timestamp
                 vehicle.setLastOnlineAt(LocalDateTime.now());
                 vehicleRepository.save(vehicle);
-                
+                if (savedLocationTimestamp != null) {
+                    // Only advance the in-process freshness cache after all writes succeed.
+                    freshnessGuard.recordApplied(vehicleId, savedLocationTimestamp);
+                }
+
             } else {
                 log.warn("Unknown status '{}' for vehicle {}", message.getStatus(), message.getCarId());
             }

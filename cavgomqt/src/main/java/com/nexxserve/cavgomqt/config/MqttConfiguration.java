@@ -7,9 +7,10 @@ import com.nexxserve.cavgomqt.service.RabbitMQVehicleLocationPublisherService;
 import com.nexxserve.cavgomqt.service.NavigaService;
 import com.nexxserve.cavgomqt.service.MqttLocationListenerService;
 import com.nexxserve.cavgomqt.service.DriverStateInboundHandler;
+import com.nexxserve.cavgomqt.service.LocationFreshnessService;
+import com.nexxserve.cavgomqt.util.SpeedUnits;
 import com.nexxserve.cavgomqt.dto.mqtt.BookingBundle;
 import com.nexxserve.cavgomqt.dto.incoming.IncomingVehicleStatusData;
-import com.nexxserve.cavgomqt.dto.incoming.IncomingUserLocationData;
 import com.nexxserve.cavgomqt.dto.VehicleLocationUpdateMessage;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
@@ -60,6 +61,9 @@ public class MqttConfiguration {
 
     @Autowired
     private MqttLocationListenerService locationListenerService;
+
+    @Autowired
+    private LocationFreshnessService locationFreshnessService;
 
     // Lazily resolved to avoid a config -> service -> channel -> config cycle.
     @Autowired
@@ -199,10 +203,8 @@ public class MqttConfiguration {
         return new DirectChannel();
     }
 
-    @Bean
-    public MessageChannel userLocationChannel() {
-        return new DirectChannel();
-    }
+    // No user-location channel: current Android builds attach user_id to the
+    // vehicle batch, so the batch is the only location ingress.
 
     @Bean
     public MessageChannel driverStateAckChannel() {
@@ -379,27 +381,8 @@ public class MqttConfiguration {
         return adapter;
     }
 
-    @Bean
-    public MessageProducer userLocationInbound() {
-        String adapterClientId = clientId + "-user-location-" + System.currentTimeMillis();
-        String topic = "users/+/location/update";
-        logger.info("🔔 Setting up MQTT inbound adapter (JSON):");
-        logger.info("  - Topic: {}", topic);
-        logger.info("  - Adapter Client ID: {}", adapterClientId);
-        logger.info("  - Broker: {}", brokerUrl);
-
-        MqttPahoMessageDrivenChannelAdapter adapter = new MqttPahoMessageDrivenChannelAdapter(
-                brokerUrl,
-                adapterClientId,
-                mqttClientFactory(),
-                topic);
-        adapter.setCompletionTimeout(10000);
-        adapter.setConverter(new DefaultPahoMessageConverter());
-        adapter.setQos(1);
-        adapter.setOutputChannel(userLocationChannel());
-        logger.info("✅ User location inbound adapter configured");
-        return adapter;
-    }
+    // `users/+/location/update` is intentionally no longer subscribed. User
+    // identity arrives inside the protobuf vehicle batch (user_id field).
 
     @Bean
     public MessageProducer driverStateInbound() {
@@ -482,23 +465,37 @@ public class MqttConfiguration {
                 locationMsg.setCarId(effectiveCarId);
                 locationMsg.setStatus(effectiveStatus);
                 locationMsg.setTimestamp(effectiveTimestamp);
-                locationMsg.setCurrentLatitude(statusData.getCurrentLatitude()); // Can be null
-                locationMsg.setCurrentLongitude(statusData.getCurrentLongitude()); // Can be null
-                locationMsg.setCurrentSpeed(statusData.getCurrentSpeed()); // Can be null
-                locationMsg.setAccuracy(statusData.getAccuracy()); // Can be null
-                locationMsg.setBearing(statusData.getBearing()); // Can be null
+                boolean hasLocation = statusData.getCurrentLatitude() != null
+                        && statusData.getCurrentLongitude() != null;
+                // Shared per-vehicle gate: a stale/future sample is downgraded to
+                // a status-only publish and never reaches Naviga. Payloads without
+                // coordinates do not touch the freshness watermark.
+                boolean freshLocation = hasLocation
+                        && locationFreshnessService.accept(effectiveCarId, effectiveTimestamp);
+                if (hasLocation && !freshLocation) {
+                    logger.info("⏭️ Skipping stale/out-of-order location for carId={} (ts={})",
+                            effectiveCarId, effectiveTimestamp);
+                }
+                locationMsg.setCurrentLatitude(freshLocation ? statusData.getCurrentLatitude() : null);
+                locationMsg.setCurrentLongitude(freshLocation ? statusData.getCurrentLongitude() : null);
+                // car/{id}/status and heartbeat report km/h; validate it once here.
+                Double reportedSpeedKmh = SpeedUnits.sanitizeKmh(statusData.getCurrentSpeed());
+                locationMsg.setCurrentSpeed(freshLocation ? reportedSpeedKmh : null); // km/h, validated
+                locationMsg.setAccuracy(freshLocation ? statusData.getAccuracy() : null);
+                locationMsg.setBearing(freshLocation ? statusData.getBearing() : null);
 
-                // Publish to RabbitMQ
+                // Publish to RabbitMQ (status still flows when the fix is stale)
                 vehicleLocationPublisherService.publish(locationMsg);
 
-                // Send GPS update to Naviga API if location data is available
-                if (statusData.getCurrentLatitude() != null && statusData.getCurrentLongitude() != null) {
+                // Send GPS update to Naviga only for a fresh, accepted fix.
+                // Naviga expects m/s — never forward the km/h value unchanged.
+                if (freshLocation) {
                     try {
                         navigaService.updateGps(
                                 effectiveCarId,
                                 statusData.getCurrentLatitude(),
                                 statusData.getCurrentLongitude(),
-                                statusData.getCurrentSpeed(),
+                                SpeedUnits.kmhToMs(reportedSpeedKmh),
                                 statusData.getBearing(), // heading
                                 statusData.getAccuracy(),
                                 effectiveTimestamp);
@@ -624,23 +621,37 @@ public class MqttConfiguration {
                 locationMsg.setCarId(effectiveCarId);
                 locationMsg.setStatus(effectiveStatus);
                 locationMsg.setTimestamp(effectiveTimestamp);
-                locationMsg.setCurrentLatitude(statusData.getCurrentLatitude()); // Can be null
-                locationMsg.setCurrentLongitude(statusData.getCurrentLongitude()); // Can be null
-                locationMsg.setCurrentSpeed(statusData.getCurrentSpeed()); // Can be null
-                locationMsg.setAccuracy(statusData.getAccuracy()); // Can be null
-                locationMsg.setBearing(statusData.getBearing()); // Can be null
+                boolean hasLocation = statusData.getCurrentLatitude() != null
+                        && statusData.getCurrentLongitude() != null;
+                // Shared per-vehicle gate: a stale/future sample is downgraded to
+                // a status-only publish and never reaches Naviga. Payloads without
+                // coordinates do not touch the freshness watermark.
+                boolean freshLocation = hasLocation
+                        && locationFreshnessService.accept(effectiveCarId, effectiveTimestamp);
+                if (hasLocation && !freshLocation) {
+                    logger.info("⏭️ Skipping stale/out-of-order location for carId={} (ts={})",
+                            effectiveCarId, effectiveTimestamp);
+                }
+                locationMsg.setCurrentLatitude(freshLocation ? statusData.getCurrentLatitude() : null);
+                locationMsg.setCurrentLongitude(freshLocation ? statusData.getCurrentLongitude() : null);
+                // car/{id}/status and heartbeat report km/h; validate it once here.
+                Double reportedSpeedKmh = SpeedUnits.sanitizeKmh(statusData.getCurrentSpeed());
+                locationMsg.setCurrentSpeed(freshLocation ? reportedSpeedKmh : null); // km/h, validated
+                locationMsg.setAccuracy(freshLocation ? statusData.getAccuracy() : null);
+                locationMsg.setBearing(freshLocation ? statusData.getBearing() : null);
 
-                // Publish to RabbitMQ
+                // Publish to RabbitMQ (status still flows when the fix is stale)
                 vehicleLocationPublisherService.publish(locationMsg);
 
-                // Send GPS update to Naviga API if location data is available
-                if (statusData.getCurrentLatitude() != null && statusData.getCurrentLongitude() != null) {
+                // Send GPS update to Naviga only for a fresh, accepted fix.
+                // Naviga expects m/s — never forward the km/h value unchanged.
+                if (freshLocation) {
                     try {
                         navigaService.updateGps(
                                 effectiveCarId,
                                 statusData.getCurrentLatitude(),
                                 statusData.getCurrentLongitude(),
-                                statusData.getCurrentSpeed(),
+                                SpeedUnits.kmhToMs(reportedSpeedKmh),
                                 statusData.getBearing(), // heading
                                 statusData.getAccuracy(),
                                 effectiveTimestamp);
@@ -725,88 +736,8 @@ public class MqttConfiguration {
         };
     }
 
-    @Bean
-    @ServiceActivator(inputChannel = "userLocationChannel")
-    public MessageHandler userLocationHandler() {
-        return message -> {
-            logger.info("👤 ✅ MQTT MESSAGE ARRIVED: users/+/location/update");
-
-            String payload = String.valueOf(message.getPayload());
-            String topic = (String) message.getHeaders().get("mqtt_receivedTopic");
-
-            try {
-                IncomingUserLocationData data = objectMapper.readValue(payload, IncomingUserLocationData.class);
-                if (data.getLatitude() == null || data.getLongitude() == null) {
-                    logger.warn("⚠️ User location update missing coordinates; topic={}", topic);
-                    return;
-                }
-
-                String userId = data.getUserId();
-                if (userId == null || userId.trim().isEmpty() && topic != null && topic.startsWith("users/")) {
-                    String[] parts = topic.split("/");
-                    if (parts.length > 1) {
-                        userId = parts[1];
-                    }
-                }
-
-                String carId = data.getVehicleId();
-                // If the phone reports an old car, force the versioned driver-state
-                // channel back into emit mode for that device.
-                driverStateInboundHandler.getObject().handleUserLocation(userId, carId);
-                long timestamp = data.getTimestamp() != null ? data.getTimestamp() : System.currentTimeMillis();
-
-                // App publishes m/s; the vehicle-location fanout contract is km/h.
-                double speedMs = data.getSpeed() != null ? data.getSpeed() : 0d;
-                if (!Double.isFinite(speedMs) || speedMs < 0) {
-                    speedMs = 0;
-                }
-                double speedKmh = speedMs * 3.6d;
-
-                if (carId == null || carId.trim().isEmpty()) {
-                    logger.info("ℹ️ User location received without vehicleId (user={}); no car location to update",
-                            userId);
-                    return;
-                }
-
-                vehicleLocationPublisherService.publishLocationUpdate(
-                        carId,
-                        "ONLINE",
-                        timestamp,
-                        data.getLatitude(),
-                        data.getLongitude(),
-                        speedKmh,
-                        data.getAccuracy(),
-                        data.getBearing()
-                );
-
-                try {
-                    vehicleRegistryService.updateVehicleStatus(Long.valueOf(carId), true, timestamp);
-                } catch (NumberFormatException ignored) {
-                    logger.debug("Vehicle id is not numeric; skipping registry status update: {}", carId);
-                }
-
-                try {
-                    navigaService.updateGps(
-                            carId,
-                            data.getLatitude(),
-                            data.getLongitude(),
-                            speedMs,
-                            data.getBearing(),
-                            data.getAccuracy(),
-                            timestamp
-                    );
-                } catch (Exception navigaError) {
-                    logger.debug("Naviga forward skipped for user location: {}", navigaError.getMessage());
-                }
-
-                logger.info("✅ Forwarded user location to vehicle fanout: user={} car={} speed={} km/h",
-                        userId, carId, speedKmh);
-            } catch (Exception e) {
-                logger.warn("⚠️ Failed to process user location update: {}", e.getMessage());
-                logger.debug("User location payload: {}", payload);
-            }
-        };
-    }
+    // No user-location JSON handler: user data is read from LocationBatch.user_id
+    // by MqttLocationListenerService and the batch itself is the single ingress.
 
     // === OUTBOUND HANDLERS ===
 

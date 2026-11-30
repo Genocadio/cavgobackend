@@ -33,7 +33,7 @@ public class VehicleLocation extends BaseEntity {
     private Double longitude;
 
     @Column(name = "speed")
-    private Double speed; // in meters per second, nullable
+    private Double speed; // km/h (vehicle.location.updates.fanout contract), nullable
 
     @Column(name = "accuracy")
     private Double accuracy; // in meters, nullable

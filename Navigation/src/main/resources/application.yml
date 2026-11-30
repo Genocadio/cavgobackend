@@ -32,6 +32,8 @@ spring:
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USERNAME:admin}
     password: ${RABBITMQ_PASSWORD:admin}
+    publisher-confirm-type: correlated
+    publisher-returns: true
 
 osrm:
   url: ${OSRM_URL:http://localhost:5001}
@@ -64,6 +66,12 @@ navigation:
   persistence:
     periodic-save-interval-seconds: 10  # Save navigation state every 10 seconds
     snapshot-retention-days: 30  # Keep snapshots for 30 days
+  outbox:
+    poll-ms: 1000
+    batch-size: 50
+    max-attempts: 5
+    backoff-ms: 1000
+    confirm-timeout-ms: 5000
 
 eureka:
   client:

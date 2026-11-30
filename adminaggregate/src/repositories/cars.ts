@@ -1,4 +1,4 @@
-import { count, eq, sql, desc, asc } from "drizzle-orm";
+import { and, count, eq, isNull, lt, or, sql, desc, asc } from "drizzle-orm";
 import type { InferSelectModel } from "drizzle-orm";
 import { db } from "../db/client";
 import { cars, driverCarAssignments, trips, tripMetrics } from "../db/schema";
@@ -90,10 +90,29 @@ export async function updateCar(car: Car): Promise<Car> {
 }
 
 export async function updateCarLocation(carId: string, currentLocation: CurreLocation | null): Promise<Car> {
-  await db
-    .update(cars)
-    .set(mapLocationFields(currentLocation))
-    .where(eq(cars.id, carId));
+  const fields = mapLocationFields(currentLocation);
+
+  // A delayed projection must never move a car backwards. Equal timestamps are
+  // already represented by an existing row, so only strictly newer samples win.
+  if (fields.currentLocationTimestamp instanceof Date) {
+    await db
+      .update(cars)
+      .set(fields)
+      .where(
+        and(
+          eq(cars.id, carId),
+          or(
+            isNull(cars.currentLocationTimestamp),
+            lt(cars.currentLocationTimestamp, fields.currentLocationTimestamp)
+          )
+        )
+      );
+  } else {
+    await db
+      .update(cars)
+      .set(fields)
+      .where(eq(cars.id, carId));
+  }
 
   const updated = await getCarById(carId);
   if (!updated) {

@@ -1,87 +1,62 @@
 package com.nexxserve.cavgomqt.service;
 
 import com.nexxserve.cavgomqt.dto.VehicleLocationUpdateMessage;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
- * Service to publish vehicle location/status updates to RabbitMQ
- * Exchange: vehicle.location.updates.fanout (FanoutExchange)
- * Multiple services can bind their queues to this exchange to receive updates
+ * Stable ingress API for vehicle location/status updates. Transport publishing
+ * now happens in the outbox relay; this service only durably enqueues the fact.
  */
 @Service
 public class RabbitMQVehicleLocationPublisherService {
 
-    @Autowired
-    private RabbitTemplate rabbitTemplate;
+    private static final Logger logger = LoggerFactory.getLogger(RabbitMQVehicleLocationPublisherService.class);
 
-    private static final String EXCHANGE_NAME = "vehicle.location.updates.fanout";
+    @Autowired
+    private VehicleLocationOutboxService vehicleLocationOutboxService;
 
     /**
-     * Publish vehicle location/status update to RabbitMQ
-     * 
-     * Note: All location fields (latitude, longitude, speed, accuracy, bearing) are optional.
-     * The receiving service should handle null values appropriately.
-     * 
-     * @param message The vehicle location update message
+     * Enqueue a vehicle location/status update once. Callers keep their existing
+     * void-style usage; the returned parent event id is used by batch ingress.
      */
-    public void publish(VehicleLocationUpdateMessage message) {
+    public String publish(VehicleLocationUpdateMessage message) {
+        if (message == null) {
+            return null;
+        }
+
+        boolean hasLocation = message.getCurrentLatitude() != null && message.getCurrentLongitude() != null;
+        logger.info("📤 Enqueuing vehicle {} to outbox: carId={} status={} timestamp={}",
+                hasLocation ? "location" : "status", message.getCarId(),
+                message.getStatus(), message.getTimestamp());
+
         try {
-            boolean hasLocation = message.getCurrentLatitude() != null && message.getCurrentLongitude() != null;
-            
-            System.out.println("📤 === PUBLISHING VEHICLE LOCATION TO RABBITMQ ===");
-            System.out.println("  - Exchange: " + EXCHANGE_NAME + " (Fanout)");
-            System.out.println("  - Car ID: " + message.getCarId());
-            System.out.println("  - Status: " + message.getStatus());
-            System.out.println("  - Timestamp: " + message.getTimestamp());
-            
             if (hasLocation) {
-                System.out.println("  - Location: (" + message.getCurrentLatitude() + ", " + message.getCurrentLongitude() + ")");
-                System.out.println("  - Speed: " + (message.getCurrentSpeed() != null ? message.getCurrentSpeed() + " km/h" : "not provided"));
-                System.out.println("  - Accuracy: " + (message.getAccuracy() != null ? message.getAccuracy() + " m" : "not provided"));
-                System.out.println("  - Bearing: " + (message.getBearing() != null ? message.getBearing() + "°" : "not provided"));
-            } else {
-                System.out.println("  - Location: NOT PROVIDED (status update only)");
+                return vehicleLocationOutboxService.enqueueLocationObservation(message);
             }
-            
-            // Publish to fanout exchange - routing key is ignored for fanout exchanges
-            // Let RabbitTemplate's Jackson converter handle serialization automatically
-            // This sets the correct __TypeId__ header for proper deserialization
-            rabbitTemplate.convertAndSend(EXCHANGE_NAME, "", message);
-            
-            System.out.println("✅ SUCCESS: Vehicle " + (hasLocation ? "location" : "status") + " published to RabbitMQ");
-            System.out.println("  - Car ID: " + message.getCarId());
-            System.out.println("  - Status: " + message.getStatus());
-            
+            return vehicleLocationOutboxService.enqueueLegacyStatus(message);
         } catch (Exception e) {
-            System.err.println("❌ FAILED to publish vehicle location to RabbitMQ:");
-            System.err.println("  - Error: " + e.getMessage());
-            System.err.println("  - Car ID: " + (message != null ? message.getCarId() : "null"));
-            System.err.println("  - Status: " + (message != null ? message.getStatus() : "null"));
-            e.printStackTrace();
+            logger.warn("⚠️ Failed to enqueue vehicle location update: carId={} error={}",
+                    message.getCarId(), e.getMessage());
+            return null;
         }
     }
 
-    /**
-     * Create and publish a vehicle status message
-     * This is a convenience method for simple status updates
-     */
-    public void publishStatus(String carId, String status, Long timestamp) {
+    /** Create and enqueue a vehicle status message. */
+    public String publishStatus(String carId, String status, Long timestamp) {
         VehicleLocationUpdateMessage message = new VehicleLocationUpdateMessage();
         message.setCarId(carId);
         message.setStatus(status);
         message.setTimestamp(timestamp);
-        // Location fields will be null for simple status updates
-        publish(message);
+        return publish(message);
     }
 
-    /**
-     * Create and publish a full vehicle location update
-     */
-    public void publishLocationUpdate(String carId, String status, Long timestamp,
-                                      Double latitude, Double longitude,
-                                      Double speed, Double accuracy, Double bearing) {
+    /** Create and enqueue a full vehicle location update. */
+    public String publishLocationUpdate(String carId, String status, Long timestamp,
+                                       Double latitude, Double longitude,
+                                       Double speed, Double accuracy, Double bearing) {
         VehicleLocationUpdateMessage message = new VehicleLocationUpdateMessage();
         message.setCarId(carId);
         message.setStatus(status);
@@ -91,7 +66,6 @@ public class RabbitMQVehicleLocationPublisherService {
         message.setCurrentSpeed(speed);
         message.setAccuracy(accuracy);
         message.setBearing(bearing);
-        publish(message);
+        return publish(message);
     }
 }
-

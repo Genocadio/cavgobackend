@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nexxserve.cavgomqt.dto.*;
 import com.nexxserve.cavgomqt.dto.incoming.*;
 import com.nexxserve.cavgomqt.dto.naviga.NavigaGpsUpdateRequest;
+import com.nexxserve.cavgomqt.util.SpeedUnits;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.slf4j.Logger;
@@ -81,14 +82,22 @@ public class TripReceiverService {
                 return;
             }
 
-            // Always use current time to avoid back-dated GPS writes
-            Long eventTimestamp = System.currentTimeMillis();
+            // Prefer the event's own timestamp. If the payload is stale or undated,
+            // the coordinates are still forwarded with a fresh timestamp, but the
+            // stale speed is dropped instead of being laundered into a new sample.
+            long nowMs = System.currentTimeMillis();
+            Long payloadTimestamp = resolvePayloadTimestamp(tripData);
+            boolean stalePayload = payloadTimestamp == null
+                    || payloadTimestamp > nowMs + 60_000L
+                    || nowMs - payloadTimestamp > 15 * 60 * 1000L;
+            Long eventTimestamp = stalePayload ? nowMs : payloadTimestamp;
 
             NavigaGpsUpdateRequest gpsUpdate = new NavigaGpsUpdateRequest();
             gpsUpdate.setLatitude(latitude);
             gpsUpdate.setLongitude(longitude);
-            if (tripData.getCurrentSpeed() != null) {
-                gpsUpdate.setSpeed(tripData.getCurrentSpeed());
+            if (!stalePayload && tripData.getCurrentSpeed() != null) {
+                // Trips DB stores km/h; Naviga's GPS contract is m/s.
+                gpsUpdate.setSpeed(SpeedUnits.kmhToMs(tripData.getCurrentSpeed()));
             }
             gpsUpdate.setTimestamp(DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(eventTimestamp)));
 
@@ -108,6 +117,24 @@ public class TripReceiverService {
             logger.error("❌ Error processing trip event message: {}", e.getMessage(), e);
             e.printStackTrace();
         }
+    }
+
+    /** Resolve the trip event's own timestamp (ISO-8601 or epoch millis). */
+    private Long resolvePayloadTimestamp(Trip tripData) {
+        String updatedAt = tripData.getUpdatedAt();
+        if (updatedAt != null && !updatedAt.isBlank()) {
+            try {
+                return Instant.parse(updatedAt).toEpochMilli();
+            } catch (Exception ignored) {
+                logger.debug("Unparseable trip updatedAt: {}", updatedAt);
+            }
+        }
+        Long completionTime = tripData.getCompletionTime();
+        if (completionTime == null || completionTime <= 0L) {
+            return null;
+        }
+        // 10-digit values are epoch seconds; 13-digit values are already millis.
+        return completionTime < 100_000_000_000L ? completionTime * 1_000L : completionTime;
     }
 
     /**

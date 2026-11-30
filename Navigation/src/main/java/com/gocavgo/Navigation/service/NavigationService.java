@@ -52,6 +52,10 @@ public class NavigationService {
     @Value("${navigation.gps.max-progress-offset-meters:200}")
     private double maxProgressOffsetMeters;
 
+    /** 45 m/s = 162 km/h. Faster readings are treated as sensor/GPS glitches. */
+    @Value("${navigation.gps.max-speed-ms:45}")
+    private double maxSpeedMs;
+
     /**
      * Process GPS update and update navigation state
      */
@@ -84,6 +88,14 @@ public class NavigationService {
             throw new IllegalArgumentException("OUT_OF_ORDER_TIMESTAMP: carId=" + carId +
                 ", tripId=" + tripId + ", last=" + state.getLastUpdateTime() +
                 ", new=" + timestamp + ", diffSeconds=" + diffSeconds);
+        }
+
+        // Reject future-dated samples: a bad device clock can freeze every later
+        // update as "out of order" and can launder stale speeds as fresh.
+        if (timestamp.isAfter(Instant.now().plusSeconds(60))) {
+            log.warn("Rejecting future-dated GPS update for carId: {}, timestamp: {}", carId, timestamp);
+            throw new IllegalArgumentException("GPS_IN_FUTURE: carId=" + carId + ", tripId=" + tripId +
+                    ", ts=" + timestamp);
         }
 
         // Validate GPS age (only if validation is enabled)
@@ -144,15 +156,23 @@ public class NavigationService {
         state.setLastUpdateTime(timestamp);
         state.setTripId(tripId); // Ensure tripId is set (in case it wasn't initialized)
 
+        // Speed sanity clamp: never let a glitch poison currentSpeed, the EMA used
+        // for ETA, or the trip-update fanout consumed by the apps.
+        double sanitizedSpeed = speed;
+        if (!Double.isFinite(sanitizedSpeed) || sanitizedSpeed < 0d || sanitizedSpeed > maxSpeedMs) {
+            log.warn("Rejecting implausible speed {} m/s for carId: {} — using 0", speed, carId);
+            sanitizedSpeed = 0d;
+        }
+
         // Update current location in state (Snapped or Raw based on config)
         state.setCurrentLatitude(displayLocation[0]);
         state.setCurrentLongitude(displayLocation[1]);
-        state.setCurrentSpeed(speed);
+        state.setCurrentSpeed(sanitizedSpeed);
         state.setCurrentHeading(heading);
         state.setCurrentLocationTimestamp(timestamp);
 
         // Update average speed (simple moving average)
-        updateAverageSpeed(state, speed);
+        updateAverageSpeed(state, sanitizedSpeed);
 
         // Check for leg completion (advance leg index if we passed the stop).
         // Only advance when progress is allowed — a bogus far-away snap must not

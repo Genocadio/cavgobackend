@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gocavgo.com/contracts/events/navigation.trip.completed.v1.schema.json",
+  "title": "navigation.trip.completed v1",
+  "description": "Navigation-owned completion fact. Owner: Navigation. cavgotrips decides canonical trip status from it.",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "occurred_at", "recorded_at", "source_service", "data"],
+  "properties": {
+    "event_type": { "const": "navigation.trip.completed.v1" },
+    "data": {
+      "type": "object",
+      "required": ["trip_id", "car_id"],
+      "properties": {
+        "trip_id": { "type": "string" },
+        "car_id": { "type": "string" },
+        "status": { "type": "string" },
+        "completed_at": { "type": ["string", "null"], "format": "date-time" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
