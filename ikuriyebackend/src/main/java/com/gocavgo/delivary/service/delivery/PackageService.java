@@ -1606,10 +1606,20 @@ public class PackageService {
         return toResponse(pkg);
     }
 
+    private static String safePackageNotFoundMessage(String code) {
+        if (code == null || code.isBlank() || code.regionMatches(true, 0, "CRD1.", 0, 5)) {
+            return "Package not found";
+        }
+        return "Package not found: " + code;
+    }
+
     @Transactional(readOnly = true)
     public PackageResponse getPackageByTrackingCode(String code) {
-        var pkg = packageRepo.findByTrackingCode(code)
-                .orElseThrow(() -> new BusinessValidationException("Package not found: " + code));
+        String raw = code == null ? "" : code.trim();
+        var pkg = packageRepo.findByTrackingCode(raw)
+                .or(() -> packageRepo.findByTrackingCode(raw.toUpperCase(Locale.ROOT)))
+                .or(() -> credentialBindingService.resolveBoundPackageId(raw).flatMap(packageRepo::findById))
+                .orElseThrow(() -> new BusinessValidationException(safePackageNotFoundMessage(raw)));
         return toResponse(pkg);
     }
 
@@ -1620,9 +1630,11 @@ public class PackageService {
      */
     @Transactional(readOnly = true)
     public PublicTrackedPackage getPublicTracking(String code) {
-        String cleanCode = code == null ? "" : code.trim().toUpperCase(Locale.ROOT);
+        String raw = code == null ? "" : code.trim();
+        String cleanCode = raw.toUpperCase(Locale.ROOT);
         var pkg = packageRepo.findByTrackingCode(cleanCode)
-                .orElseThrow(() -> new BusinessValidationException("Package not found: " + cleanCode));
+                .or(() -> credentialBindingService.resolveBoundPackageId(raw).flatMap(packageRepo::findById))
+                .orElseThrow(() -> new BusinessValidationException(safePackageNotFoundMessage(cleanCode)));
 
         var locations = locationRepo.findByPackageId(pkg.getId());
         String origin = locations.stream()

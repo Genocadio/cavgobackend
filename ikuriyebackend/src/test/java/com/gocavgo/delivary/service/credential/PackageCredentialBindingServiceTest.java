@@ -175,6 +175,23 @@ class PackageCredentialBindingServiceTest {
         verifyNoInteractions(nexIdClient);
     }
 
+    @Test
+    void resolvesBoundPackageByQrPayloadOrPublicCode() {
+        PackageCredentialStockEntity bound = availableStock();
+        bound.setPackageId(packageId);
+        bound.setStatus(CredentialStockStatus.CONSUMED);
+        when(stockRepo.findByCredentialHash(crypto.sha256Hex(TOKEN))).thenReturn(Optional.of(bound));
+        when(stockRepo.findByPublicCodeHash(crypto.sha256Hex(PUBLIC_CODE))).thenReturn(Optional.of(bound));
+
+        assertEquals(Optional.of(packageId), service.resolveBoundPackageId(TOKEN));
+        assertEquals(Optional.of(packageId), service.resolveBoundPackageId("abc-123"));
+        assertTrue(service.resolveBoundPackageId("NOT-A-CODE").isEmpty());
+
+        bound.setStatus(CredentialStockStatus.VOID);
+        assertTrue(service.resolveBoundPackageId(TOKEN).isEmpty());
+        verifyNoInteractions(nexIdClient);
+    }
+
     private void stubStockLookup(PackageCredentialStockEntity stock) {
         when(stockRepo.findByCredentialHashForUpdate(crypto.sha256Hex(TOKEN)))
                 .thenReturn(Optional.of(stock));

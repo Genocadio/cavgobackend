@@ -238,6 +238,37 @@ public class PackageCredentialBindingService {
                 .orElseThrow(() -> new BusinessValidationException("Credential not found"));
     }
 
+    /**
+     * Resolves a scanned NexID QR payload (CRD1.*) or 6-char public tag code
+     * to its bound package id. After consumption, all lookups stay local to Cavgo
+     * (never hitting NexID) and only BINDING/CONSUMED stock is returned.
+     */
+    @Transactional(readOnly = true)
+    public Optional<UUID> resolveBoundPackageId(String rawValue) {
+        if (rawValue == null || rawValue.isBlank()) return Optional.empty();
+        String raw = rawValue.trim();
+        if (raw.regionMatches(true, 0, "TWESE_CODE:", 0, "TWESE_CODE:".length())) {
+            raw = raw.substring("TWESE_CODE:".length()).trim();
+        }
+        if (raw.isEmpty()) return Optional.empty();
+
+        Optional<PackageCredentialStockEntity> stockOpt;
+        if (raw.regionMatches(true, 0, "CRD1.", 0, 5)) {
+            stockOpt = stockRepo.findByCredentialHash(crypto.sha256Hex(raw));
+        } else {
+            String code = crypto.normalizePublicCode(raw);
+            if (!code.matches("[0-9A-HJKMNP-TV-Z]{6}")) {
+                return Optional.empty();
+            }
+            stockOpt = stockRepo.findByPublicCodeHash(crypto.sha256Hex(code));
+        }
+        return stockOpt
+                .filter(s -> s.getPackageId() != null)
+                .filter(s -> s.getStatus() == CredentialStockStatus.CONSUMED
+                        || s.getStatus() == CredentialStockStatus.BINDING)
+                .map(PackageCredentialStockEntity::getPackageId);
+    }
+
     private void assertWorkerOrDriver(Long actorId, Role role) {
         if (role != Role.WORKER && role != Role.DRIVER) {
             throw new BusinessValidationException("Only workers and drivers can bind credentials");
