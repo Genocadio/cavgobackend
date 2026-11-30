@@ -12,6 +12,8 @@ import com.gocavgo.delivary.enums.delivery.PackageEventType;
 import com.gocavgo.delivary.enums.delivery.PackageOrigin;
 import com.gocavgo.delivary.enums.delivery.PackageStatus;
 import com.gocavgo.delivary.enums.delivery.SortOrder;
+import com.gocavgo.delivary.dto.delivery.input.AcceptTransferCredentialInput;
+import com.gocavgo.delivary.dto.credential.input.BindPackageCredentialInput;
 import com.gocavgo.delivary.dto.delivery.input.AssignDriverInput;
 import com.gocavgo.delivary.dto.delivery.input.AssignPackageCompanyInput;
 import com.gocavgo.delivary.dto.delivery.input.AssignPackageTripInput;
@@ -60,6 +62,7 @@ import com.gocavgo.delivary.enums.notification.NoticeEventType;
 import com.gocavgo.delivary.service.notification.NoticeEventMapper;
 import com.gocavgo.delivary.service.notification.NoticeService;
 import com.gocavgo.delivary.service.storage.StorageService;
+import com.gocavgo.delivary.service.credential.PackageCredentialBindingService;
 import com.gocavgo.delivary.dto.delivery.output.OfferClaimedEvent;
 import com.gocavgo.delivary.config.PackageAggregatorSyncClient;
 import com.gocavgo.delivary.service.subscription.OfferClaimedPublisher;
@@ -143,6 +146,7 @@ public class PackageService {
     private final PackageAggregatorSyncClient packageAggregatorSyncClient;
     private final com.gocavgo.delivary.repository.user.DriverProfileJpaRepository driverProfileRepo;
     private final com.gocavgo.delivary.repository.user.WorkerProfileJpaRepository workerProfileRepo;
+    private final PackageCredentialBindingService credentialBindingService;
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -616,6 +620,12 @@ public class PackageService {
 
     @Transactional
     public TransferAcceptResult acceptPackageByTransfer(Long actorId, UUID transferId, String transferCode, Long tripId) {
+        return acceptPackageByTransfer(actorId, transferId, transferCode, tripId, null);
+    }
+
+    @Transactional
+    public TransferAcceptResult acceptPackageByTransfer(Long actorId, UUID transferId, String transferCode, Long tripId,
+                                                        AcceptTransferCredentialInput credentialInput) {
         // Find and validate the transfer (with pessimistic lock to prevent race conditions)
         var transferEntity = transferService.getTransferEntityWithLock(transferId);
 
@@ -695,6 +705,21 @@ public class PackageService {
             acceptedPackages.add(acceptPackageEntity(pkg, actorId, custodianRole, driverTrip, actorCompanyId));
         }
 
+        // Bind and burn the physical sticker in the same transaction as
+        // acceptance. A rejected NexID credential rolls the acceptance back.
+        if (credentialInput != null) {
+            UUID bindPackageId = resolveCredentialPackageId(credentialInput, packages);
+            var bindInput = new BindPackageCredentialInput(
+                    bindPackageId,
+                    credentialInput.credential(),
+                    credentialInput.source(),
+                    credentialInput.deviceId(),
+                    credentialInput.latitude(),
+                    credentialInput.longitude(),
+                    credentialInput.idempotencyKey());
+            credentialBindingService.bind(actorId, actorRole, bindInput);
+        }
+
         // Complete the transfer
         transferEntity.setStatus(TransferStatus.DONE);
         // Persist the derived trip too, not just a caller-supplied ID, so the
@@ -732,6 +757,23 @@ public class PackageService {
         var transferResp = transferService.toResponse(transferEntity, transferPackages, null);
 
         return new TransferAcceptResult(transferResp, acceptResults);
+    }
+
+    private static UUID resolveCredentialPackageId(AcceptTransferCredentialInput input,
+                                                   List<PackageEntity> packages) {
+        if (input.packageId() != null) {
+            UUID requested = input.packageId();
+            boolean belongs = packages.stream().anyMatch(pkg -> requested.equals(pkg.getId()));
+            if (!belongs) {
+                throw new BusinessValidationException("Credential package is not part of this transfer");
+            }
+            return requested;
+        }
+        if (packages.size() != 1) {
+            throw new BusinessValidationException(
+                    "Credential packageId is required when a transfer contains multiple packages");
+        }
+        return packages.get(0).getId();
     }
 
     @Transactional

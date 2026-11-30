@@ -530,6 +530,97 @@ input AcceptTransferInput {
     transferCode: String
     "Optional: Driver trip ID linked to the accepted package"
     tripId: ID
+    "Optional: physical credential presented at first acceptance. Binding and consumption happen atomically with acceptance."
+    credential: AcceptTransferCredentialInput
+}
+
+"Physical credential presented during acceptTransfer."
+input AcceptTransferCredentialInput {
+    "Package UUID. Required when the transfer contains multiple packages."
+    packageId: ID
+    "Full CRD1 QR payload or the Cavgo-owned six-character public code"
+    credential: String!
+    "QR scan or manual entry"
+    source: CredentialScanSource!
+    "Optional hashed device identifier"
+    deviceId: String
+    "Optional coarse latitude"
+    latitude: Float
+    "Optional coarse longitude"
+    longitude: Float
+    "Client-generated idempotency key for retry safety"
+    idempotencyKey: String!
+}
+
+"Lifecycle of a physical credential in Cavgo stock."
+enum CredentialStockStatus {
+    AVAILABLE
+    BINDING
+    CONSUMED
+    QUARANTINE
+    VOID
+}
+
+"How a credential was presented for binding."
+enum CredentialScanSource {
+    QR
+    MANUAL
+}
+
+"Action taken when unused printed stock is lost or damaged."
+enum CredentialVoidAction {
+    SUSPEND
+    REVOKE
+}
+
+"Bind a physical credential to a package at first acceptance."
+input BindPackageCredentialInput {
+    "Package UUID being accepted"
+    packageId: ID!
+    "Full CRD1 QR payload or the Cavgo-owned six-character public code"
+    credential: String!
+    "QR scan or manual entry"
+    source: CredentialScanSource!
+    "Optional hashed device identifier"
+    deviceId: String
+    "Optional coarse latitude (rounded to two decimals before storage)"
+    latitude: Float
+    "Optional coarse longitude (rounded to two decimals before storage)"
+    longitude: Float
+    "Client-generated idempotency key for retry safety"
+    idempotencyKey: String!
+}
+
+"Void or revoke unused credential stock."
+input VoidPackageCredentialInput {
+    "Credential stock UUID"
+    stockId: ID!
+    "Suspend for temporary loss, revoke for confirmed compromise"
+    action: CredentialVoidAction!
+    "Operational reason — never contains credential plaintext"
+    reason: String!
+    "Client-generated idempotency key"
+    idempotencyKey: String!
+}
+
+"Safe result of a credential bind or void. Never contains a CRD1 token."
+type PackageCredentialBindingResult {
+    stockId: ID!
+    packageId: ID
+    publicCode: String!
+    status: CredentialStockStatus!
+    consumptionPending: Boolean!
+    boundAt: String
+}
+
+"Safe credential projection for authorised staff."
+type PackageCredentialView {
+    stockId: ID!
+    packageId: ID
+    publicCode: String!
+    status: CredentialStockStatus!
+    boundAt: String
+    consumedAt: String
 }
 
 "Input: assign a driver to a package."
@@ -835,6 +926,8 @@ type Query {
     packageByTrackingCode(code: String!): DeliveryPackage
     "Get a privacy-safe tracking view by public tracking code. No authentication required."
     publicTracking(code: String!): PublicTrackedPackage
+    "Get the physical credential bound to a package. Worker, Driver, Admin, or Super Admin only."
+    packageCredential(packageId: ID!): PackageCredentialView
     "Get all packages created by a specific user."
     packagesByCreator(
         creatorId: ID!
@@ -1119,4 +1212,8 @@ type Mutation {
     updateAvatar(mediaId: ID!): User!
     "Delete a package and all its media (files + DB rows). Only the creator, admin, or current custodian can delete."
     deletePackage(packageId: ID!): Boolean!
+    "Bind and consume a physical credential at first acceptance. Worker or Driver only."
+    bindPackageCredential(input: BindPackageCredentialInput!): PackageCredentialBindingResult!
+    "Suspend or revoke unused credential stock. Worker, Driver, Admin, or Super Admin only."
+    voidPackageCredential(input: VoidPackageCredentialInput!): PackageCredentialBindingResult!
 }

@@ -79,6 +79,25 @@ aggregator:
     # Consecutive failed pushes before /actuator/health reports this client DOWN.
     failure-threshold: ${AGGREGATOR_SYNC_FAILURE_THRESHOLD:5}
 
+# NexID physical credentials. Secrets are environment-only. The backend owns
+# package↔sticker binding; NexID only issues, verifies, activates and consumes.
+nexid:
+  base-url: ${NEXID_BASE_URL:}
+  audience: ${NEXID_AUDIENCE:cavgo}
+  # Prefer a mounted, mode-0600 file in production.
+  jwt: ${NEXID_JWT:}
+  token-file: ${NEXID_TOKEN_FILE:}
+  request-key-kid: ${NEXID_REQUEST_KEY_KID:}
+  # base64url of the 64-byte Ed25519 request key, or a mode-0600 JSON file with
+  # {"kid":"...","private_key":"..."}.
+  request-key-private: ${NEXID_REQUEST_KEY_PRIVATE:}
+  request-key-file: ${NEXID_REQUEST_KEY_FILE:}
+  # 32-byte base64 key for AES-GCM encryption of provisioning material.
+  provisioning-encryption-key: ${NEXID_PROVISIONING_ENCRYPTION_KEY:}
+  outbox:
+    poll-ms: ${NEXID_OUTBOX_POLL_MS:60000}
+    initial-delay-ms: ${NEXID_OUTBOX_INITIAL_DELAY_MS:10000}
+
 eureka:
   client:
     register-with-eureka: true

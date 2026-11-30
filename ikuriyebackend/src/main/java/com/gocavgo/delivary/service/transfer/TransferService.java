@@ -10,6 +10,7 @@ import com.gocavgo.delivary.dto.transfer.input.AddPackagesToTransferInput;
 import com.gocavgo.delivary.dto.transfer.input.CreateTransferInput;
 import com.gocavgo.delivary.dto.transfer.input.RegenerateTransferCodeInput;
 import com.gocavgo.delivary.dto.transfer.input.UpdateTransferInput;
+import com.gocavgo.delivary.dto.delivery.input.AcceptTransferCredentialInput;
 import com.gocavgo.delivary.dto.delivery.output.TransferAcceptResult;
 import com.gocavgo.delivary.dto.transfer.output.TransferEvent;
 import com.gocavgo.delivary.dto.transfer.output.TransferResponse;
@@ -229,6 +230,12 @@ public class TransferService {
      */
     @Transactional
     public TransferAcceptResult acceptTransfer(Long actorId, UUID transferId, String transferCode, Long tripId) {
+        return acceptTransfer(actorId, transferId, transferCode, tripId, null);
+    }
+
+    @Transactional
+    public TransferAcceptResult acceptTransfer(Long actorId, UUID transferId, String transferCode, Long tripId,
+                                               AcceptTransferCredentialInput credential) {
         log.info("acceptTransfer: actorId={}, transferId={}, tripId={}, ruleType check", actorId, transferId, tripId);
 
         var transfer = getTransferEntityWithLock(transferId);
@@ -237,10 +244,15 @@ public class TransferService {
             throw new BusinessValidationException("Transfer is not open for acceptance (status=" + transfer.getStatus() + ")");
         }
 
+        if (credential != null && transfer.getRuleType() == TransferRuleType.CONFIRM) {
+            throw new BusinessValidationException(
+                    "Credentials are bound after confirmTransfer for CONFIRM transfers");
+        }
+
         if (transfer.getRuleType() == TransferRuleType.AUTO
                 || transfer.getRuleType() == TransferRuleType.SECURE) {
             // Delegate to PackageService which handles package acceptance + transfer completion
-            return packageService.acceptPackageByTransfer(actorId, transferId, transferCode, tripId);
+            return packageService.acceptPackageByTransfer(actorId, transferId, transferCode, tripId, credential);
         }
 
         if (transfer.getRuleType() == TransferRuleType.CONFIRM) {
