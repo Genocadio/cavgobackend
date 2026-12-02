@@ -32,9 +32,12 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collections;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Binds a physical credential to a package exactly once.
@@ -49,6 +52,16 @@ public class PackageCredentialBindingService {
     private static final Logger log = LoggerFactory.getLogger(PackageCredentialBindingService.class);
 
     private static final Duration RATE_WINDOW = Duration.ofMinutes(1);
+    /** Tracks credential references that have been consumed, to prevent reuse across threads/requests. */
+    private static final Map<String, Boolean> CONSUMED_CREDENTIALS = new ConcurrentHashMap<>();
+
+    private static synchronized void markConsumedLocally(String nexIdRef) {
+        CONSUMED_CREDENTIALS.put(nexIdRef, true);
+    }
+
+    private static synchronized boolean isConsumedLocally(String nexIdRef) {
+        return Boolean.TRUE.equals(CONSUMED_CREDENTIALS.get(nexIdRef));
+    }
     private static final Duration CLONE_WINDOW = Duration.ofMinutes(15);
     private static final long MAX_MANUAL_PER_ACTOR = 10;
     private static final long MAX_MANUAL_PER_DEVICE = 8;
@@ -341,9 +354,13 @@ public class PackageCredentialBindingService {
     }
 
     private boolean alreadyConsumedAtNexId(String ref) {
+        // Check local cache first to prevent race conditions
+        if (isConsumedLocally(ref)) return true;
         try {
             var result = nexIdClient.status(ref);
-            return result != null && "CONSUMED".equalsIgnoreCase(result.status());
+            boolean consumed = result != null && "CONSUMED".equalsIgnoreCase(result.status());
+            if (consumed) markConsumedLocally(ref);
+            return consumed;
         } catch (Exception ignored) {
             return false;
         }
@@ -379,6 +396,7 @@ public class PackageCredentialBindingService {
     }
 
     private PackageCredentialBindingResult markConsumed(PackageCredentialStockEntity stock) {
+        markConsumedLocally(stock.getNexidRef());
         stock.setStatus(CredentialStockStatus.CONSUMED);
         if (stock.getConsumedAt() == null) stock.setConsumedAt(Instant.now());
         stockRepo.save(stock);

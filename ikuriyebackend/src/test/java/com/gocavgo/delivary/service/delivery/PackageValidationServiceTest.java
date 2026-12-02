@@ -48,14 +48,14 @@ class PackageValidationServiceTest {
     @Test
     void validateCreatorAcceptsActiveWorker() {
         when(userRepository.findById(userId)).thenReturn(Optional.of(activeUser()));
-        assertDoesNotThrow(() -> validationService.validateCreator(userId, Role.WORKER));
+        assertDoesNotThrow(() -> validationService.validateCreator(userId, Role.WORKER, 0L));
     }
 
     @Test
     void validateCreatorRejectsNonCreatorRole() {
         when(userRepository.findById(userId)).thenReturn(Optional.of(activeUser()));
         var ex = assertThrows(RuntimeException.class,
-                () -> validationService.validateCreator(userId, Role.ADMIN));
+                () -> validationService.validateCreator(userId, Role.ADMIN, 0L));
         assertEquals("User role cannot create packages: ADMIN", ex.getMessage());
     }
 

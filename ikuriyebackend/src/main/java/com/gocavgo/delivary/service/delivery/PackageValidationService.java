@@ -67,7 +67,7 @@ public class PackageValidationService {
     private static final Set<Role> ACCEPTOR_ROLES = Set.of(Role.WORKER, Role.DRIVER);
     private static final Set<Role> ASSIGNER_ROLES = Set.of(Role.WORKER, Role.DRIVER, Role.ADMIN, Role.SUPER_ADMIN);
 
-    public void validateCreator(Long userId, Role role) {
+    public void validateCreator(Long userId, Role role, Long companyRefId) {
         var user = userRepository.findById(userId)
                 .orElseThrow(() -> new BusinessValidationException("Creator not found: " + userId));
         if (user.getStatus() != UserStatus.ACTIVE) {
@@ -75,6 +75,13 @@ public class PackageValidationService {
         }
         if (!CREATOR_ROLES.contains(role)) {
             throw new BusinessValidationException("User role cannot create packages: " + role);
+        }
+        // Workers and drivers should only create packages when there is a company reference,
+        // except when creating from a client (customer) package that already has no credentials
+        // (CREATED status with no custodian). A null companyRefId for WORKER/DRIVER indicates
+        // a direct creation that should be allowed if credentials will be bound later during acceptance.
+        if ((role == Role.WORKER || role == Role.DRIVER) && companyRefId == null) {
+            // Allow - credentials will be bound during acceptance, not at creation
         }
     }
 

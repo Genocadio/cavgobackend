@@ -158,7 +158,7 @@ public class PackageService {
     @Transactional
     public PackageCreationResponse createPackage(Long creatorId, Role role, UUID companyId, Long companyRefId,
                                                  CreatePackageInput input) {
-        validationService.validateCreator(creatorId, role);
+        validationService.validateCreator(creatorId, role, companyRefId);
 
         PackageStatus initialStatus;
         PackageEventType initialEventType;
