@@ -96,7 +96,7 @@ public class PackageCredentialBindingService {
                 ? stockRepo.findByCredentialHashForUpdate(parsed.hash())
                 : stockRepo.findByPublicCodeHashForUpdate(parsed.hash());
         if (stockOpt.isEmpty()) {
-            throw new BusinessValidationException("Credential not accepted");
+            throw new BusinessValidationException("Credential not found");
         }
         var stock = stockOpt.get();
 
@@ -108,15 +108,18 @@ public class PackageCredentialBindingService {
 
         if (stock.getStatus() == CredentialStockStatus.VOID
                 || stock.getStatus() == CredentialStockStatus.QUARANTINE) {
-            throw new BusinessValidationException("Credential not accepted");
+            throw new BusinessValidationException("Credential is voided or quarantined");
         }
         if (differentActorScan && !alreadyBound) {
             stock.setStatus(CredentialStockStatus.QUARANTINE);
             stockRepo.save(stock);
-            throw new BusinessValidationException("Credential not accepted");
+            throw new BusinessValidationException("Credential scanned by another user outside valid window");
         }
         if (alreadyBound && !stock.getPackageId().equals(input.packageId())) {
             throw new BusinessValidationException("Credential is already assigned to another package");
+        }
+        if (!alreadyBound && stockRepo.existsByPackageId(input.packageId())) {
+            throw new BusinessValidationException("Package already has a credential bound");
         }
         if (!alreadyBound && stockRepo.existsByPackageId(input.packageId())) {
             throw new BusinessValidationException("Package already has a credential");
@@ -127,6 +130,17 @@ public class PackageCredentialBindingService {
 
         stock.setPackageId(input.packageId());
         stock.setBoundBy(actorId);
+
+        // Set the package's tracking code to the credential's public code
+        // This makes the credential's 6-char code the single global identifier
+        // (was null since package creation; now set on first bind)
+        if (input.packageId() != null) {
+            var pkgOpt = packageRepo.findById(input.packageId());
+            pkgOpt.ifPresent(pkg -> {
+                pkg.setTrackingCode(stock.getPublicCode());
+                packageRepo.save(pkg);
+            });
+        }
         if (stock.getBoundAt() == null) stock.setBoundAt(Instant.now());
         stock.setStatus(CredentialStockStatus.BINDING);
         stockRepo.save(stock);
@@ -134,7 +148,7 @@ public class PackageCredentialBindingService {
         String token = crypto.decrypt(stock.getEncryptedToken());
         if (token == null || token.isBlank()) {
             quarantine(stock);
-            throw new BusinessValidationException("Credential not accepted");
+            throw new BusinessValidationException("Invalid credential format - could not decrypt token");
         }
 
         String idemKey = logicalIdempotencyKey(stock.getId(), input.idempotencyKey());
@@ -142,7 +156,7 @@ public class PackageCredentialBindingService {
             NexIdVerifyResponse activationVerify = nexIdClient.verify(token, "ACTIVATE", deviceHash);
             if (!activationVerify.accepted() && !Boolean.TRUE.equals(activationVerify.activatable())) {
                 quarantine(stock);
-                throw new BusinessValidationException("Credential not accepted");
+                throw new BusinessValidationException("Credential verification failed with NexID");
             }
             if (activationVerify.ref() != null && !activationVerify.ref().isBlank()) {
                 stock.setNexidRef(activationVerify.ref());
@@ -151,20 +165,20 @@ public class PackageCredentialBindingService {
             String ref = stock.getNexidRef();
             if (ref == null || ref.isBlank()) {
                 quarantine(stock);
-                throw new BusinessValidationException("Credential not accepted");
+                throw new BusinessValidationException("Credential could not be registered with NexID");
             }
 
             if (Boolean.TRUE.equals(activationVerify.activatable())) {
                 if (activationVerify.receipt() == null || activationVerify.receipt().isBlank()) {
                     quarantine(stock);
-                    throw new BusinessValidationException("Credential not accepted");
+                    throw new BusinessValidationException("Activation receipt missing - credential could not be completed");
                 }
                 try {
                     nexIdClient.activate(ref, activationVerify.receipt(), idemKey + ":activate");
                 } catch (NexIdException e) {
                     if (e.isClientError()) {
                         quarantine(stock);
-                        throw new BusinessValidationException("Credential not accepted");
+                        throw new BusinessValidationException("Credential activation failed");
                     }
                     // A lost activation response is indistinguishable from a
                     // failed one. Lock the sticker and let the outbox finish it
@@ -190,7 +204,7 @@ public class PackageCredentialBindingService {
         } catch (NexIdException e) {
             if (e.isClientError()) {
                 quarantine(stock);
-                throw new BusinessValidationException("Credential not accepted");
+                throw new BusinessValidationException("Credential verification failed - please check credential and try again");
             }
             return pending(stock, idemKey, e.errorCode());
         } catch (BusinessValidationException e) {
@@ -345,7 +359,7 @@ public class PackageCredentialBindingService {
         }
         String code = crypto.normalizePublicCode(raw);
         if (!code.matches("[0-9A-HJKMNP-TV-Z]{6}")) {
-            throw new BusinessValidationException("Credential not accepted");
+            throw new BusinessValidationException("Invalid credential format - expected 6-character public code");
         }
         return new ParsedCredential(false, crypto.sha256Hex(code));
     }

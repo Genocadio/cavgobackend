@@ -34,7 +34,7 @@ public class PackageEntity {
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
-    @Column(name = "tracking_code", nullable = false, unique = true)
+    @Column(name = "tracking_code", unique = true)
     private String trackingCode;
 
     @Enumerated(EnumType.STRING)

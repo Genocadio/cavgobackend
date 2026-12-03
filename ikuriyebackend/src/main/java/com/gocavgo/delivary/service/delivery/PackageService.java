@@ -183,9 +183,7 @@ public class PackageService {
             }
         }
 
-        var trackingCode = generateTrackingCode();
         var pkg = PackageEntity.builder()
-                .trackingCode(trackingCode)
                 .deliveryType(input.deliveryType())
                 .status(initialStatus)
                 .creatorId(creatorId)
