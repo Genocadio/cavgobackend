@@ -155,7 +155,7 @@ class PackageCredentialBindingServiceTest {
         var ex = assertThrows(BusinessValidationException.class,
                 () -> service.bind(ACTOR_ID, Role.WORKER, qrInput(packageId, "accept-1")));
 
-        assertEquals("Credential not accepted", ex.getMessage());
+        assertEquals("Credential scanned by another user outside valid window", ex.getMessage());
         assertEquals(CredentialStockStatus.QUARANTINE, stock.getStatus());
         verifyNoInteractions(nexIdClient);
     }
