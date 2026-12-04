@@ -242,7 +242,7 @@ public class PackageService {
                     .packageId(pkg.getId())
                     .category(det.category())
                     .description(det.description())
-                    .fragile(det.fragile())
+                    .fragile(Boolean.TRUE.equals(det.fragile()))
                     .weight(det.weight())
                     .length(det.length())
                     .width(det.width())

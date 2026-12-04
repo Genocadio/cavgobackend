@@ -1136,8 +1136,8 @@ type Subscription {
 type OfferClaimedEvent {
     "Package internal UUID"
     packageId: ID!
-    "Public tracking code (e.g. CAV-XXXXXXXX)"
-    trackingCode: String!
+    "Public tracking code from bound NexID sticker credential"
+    trackingCode: String
     "Transfer internal UUID, if accepted via transfer"
     transferId: ID
     "User ID of the person who claimed/accepted the package"

@@ -317,7 +317,8 @@ public class PackageResolver {
                 input.details(),
                 input.transferRuleType(),
                 input.transferMatchCompanyId(),
-                input.transferMatchUserId()
+                input.transferMatchUserId(),
+                input.credential()
         );
 
         var response = packageService.createPackage(creatorId, role, companyId, companyRefId, resolvedInput);
