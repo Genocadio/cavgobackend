@@ -189,8 +189,8 @@ type PackageCarrierLeg {
 type DeliveryPackage {
     "Internal UUID"
     id: ID!
-    "Public-facing tracking code (e.g. CAV-XXXXXXXX)"
-    trackingCode: String!
+    "Public-facing tracking code from the bound NexID sticker credential (null for customer packages until accepted and bound)"
+    trackingCode: String
     "Type of delivery (OPEN or FIXED_ROUTE)"
     deliveryType: DeliveryType!
     "Current lifecycle status"
@@ -290,8 +290,8 @@ type DeliveryRating {
 
 "Privacy-safe tracking view for shareable public links."
 type PublicTrackedPackage {
-    "Public-facing tracking code (e.g. CAV-XXXXXXXX)"
-    trackingCode: String!
+    "Public-facing tracking code from the bound NexID sticker credential (null for customer packages until accepted and bound)"
+    trackingCode: String
     "Type of delivery (OPEN or FIXED_ROUTE)"
     deliveryType: String!
     "Current lifecycle status"
@@ -520,6 +520,8 @@ input CreatePackageInput {
     transferMatchCompanyId: ID
     "Optional: match user filter for auto-created transfer"
     transferMatchUserId: ID
+    "Physical NexID credential. Required when a WORKER or DRIVER creates a package; omitted for CUSTOMER creations."
+    credential: AcceptTransferCredentialInput
 }
 
 "Input: accept packages via a transfer (transition from CREATED to ACCEPTED for all packages in the transfer)."

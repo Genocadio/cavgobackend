@@ -34,8 +34,8 @@ public class PackageCredentialStockEntity {
     @Id
     private UUID id;
 
-    /** Cavgo-owned six-character code printed on the sticker. Not a secret. */
-    @Column(name = "public_code", nullable = false, length = 6)
+    /** Public sticker / NexID quick code printed on the sticker. Not a secret. */
+    @Column(name = "public_code", nullable = false, length = 32)
     private String publicCode;
 
     @Column(name = "public_code_hash", nullable = false, length = 64)

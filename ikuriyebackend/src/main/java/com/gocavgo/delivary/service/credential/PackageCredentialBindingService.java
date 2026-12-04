@@ -76,6 +76,10 @@ public class PackageCredentialBindingService {
     private final CredentialCryptoService crypto;
     private final ClientAddressProvider addressProvider;
 
+    public boolean isNexIdEnabled() {
+        return nexIdClient.isEnabled();
+    }
+
     @Transactional
     public PackageCredentialBindingResult bind(Long actorId, Role role,
                                                BindPackageCredentialInput input) {
@@ -96,7 +100,10 @@ public class PackageCredentialBindingService {
                 ? stockRepo.findByCredentialHashForUpdate(parsed.hash())
                 : stockRepo.findByPublicCodeHashForUpdate(parsed.hash());
         if (stockOpt.isEmpty()) {
-            throw new BusinessValidationException("Credential not found");
+            if (!nexIdClient.isEnabled()) {
+                throw new BusinessValidationException("Credential not found");
+            }
+            return bindLiveCredential(actorId, input, parsed, deviceHash, ipHash);
         }
         var stock = stockOpt.get();
 
@@ -120,9 +127,6 @@ public class PackageCredentialBindingService {
         }
         if (!alreadyBound && stockRepo.existsByPackageId(input.packageId())) {
             throw new BusinessValidationException("Package already has a credential bound");
-        }
-        if (!alreadyBound && stockRepo.existsByPackageId(input.packageId())) {
-            throw new BusinessValidationException("Package already has a credential");
         }
         if (alreadyBound && stock.getStatus() == CredentialStockStatus.CONSUMED) {
             return toResult(stock, false);
@@ -284,7 +288,7 @@ public class PackageCredentialBindingService {
             stockOpt = stockRepo.findByCredentialHash(crypto.sha256Hex(raw));
         } else {
             String code = crypto.normalizePublicCode(raw);
-            if (!code.matches("[0-9A-HJKMNP-TV-Z]{6}")) {
+            if (!code.matches("[0-9A-Z]{6,12}")) {
                 return Optional.empty();
             }
             stockOpt = stockRepo.findByPublicCodeHash(crypto.sha256Hex(code));
@@ -348,23 +352,175 @@ public class PackageCredentialBindingService {
         return BigDecimal.valueOf(value).setScale(2, RoundingMode.HALF_UP).doubleValue();
     }
 
+    /**
+     * Direct live NexID verification & binding for credentials issued by NexID that
+     * were not pre-imported into local stock (e.g. 7-char NexID quick codes or live
+     * CRD1.* QR tokens). Persists the bound stock row locally so subsequent lookups
+     * stay local and reuse is rejected deterministically.
+     */
+    private PackageCredentialBindingResult bindLiveCredential(Long actorId,
+                                                              BindPackageCredentialInput input,
+                                                              ParsedCredential parsed,
+                                                              String deviceHash,
+                                                              String ipHash) {
+        if (stockRepo.existsByPackageId(input.packageId())) {
+            throw new BusinessValidationException("Package already has a credential bound");
+        }
+
+        UUID stockId = UUID.randomUUID();
+        String clientKey = (input.idempotencyKey() == null || input.idempotencyKey().isBlank())
+                ? input.packageId().toString()
+                : input.idempotencyKey();
+        String idemKey = logicalIdempotencyKey(stockId, clientKey);
+
+        try {
+            NexIdVerifyResponse activationVerify = parsed.qrToken()
+                    ? nexIdClient.verify(parsed.raw(), "ACTIVATE", deviceHash)
+                    : nexIdClient.verifyManual(parsed.code(), "ACTIVATE", deviceHash, idemKey + ":vact");
+
+            if (activationVerify == null) {
+                throw new BusinessValidationException("Credential verification failed with NexID");
+            }
+            if ("CONSUMED".equalsIgnoreCase(activationVerify.lifecycleStatus())) {
+                throw new BusinessValidationException("Credential has already been used");
+            }
+            if (!activationVerify.accepted() && !Boolean.TRUE.equals(activationVerify.activatable())) {
+                throw new BusinessValidationException("Credential not found or not accepted by NexID");
+            }
+
+            String ref = activationVerify.ref();
+            if (ref == null || ref.isBlank()) {
+                throw new BusinessValidationException("Credential could not be registered with NexID");
+            }
+            if (isConsumedLocally(ref)) {
+                throw new BusinessValidationException("Credential has already been used");
+            }
+
+            // Guard against a QR token / quick code resolving to a NexID ref already bound locally
+            var existingByRef = stockRepo.findByNexidRef(ref);
+            if (existingByRef.isPresent()) {
+                var existing = existingByRef.get();
+                if (existing.getPackageId() != null && !existing.getPackageId().equals(input.packageId())) {
+                    throw new BusinessValidationException("Credential is already assigned to another package");
+                }
+                if (existing.getPackageId() != null && existing.getStatus() == CredentialStockStatus.CONSUMED) {
+                    return toResult(existing, false);
+                }
+            }
+
+            if (Boolean.TRUE.equals(activationVerify.activatable())) {
+                if (activationVerify.receipt() == null || activationVerify.receipt().isBlank()) {
+                    throw new BusinessValidationException("Activation receipt missing - credential could not be completed");
+                }
+                try {
+                    nexIdClient.activate(ref, activationVerify.receipt(), idemKey + ":activate");
+                } catch (NexIdException e) {
+                    if (e.isClientError()) {
+                        throw new BusinessValidationException("Credential activation failed");
+                    }
+                    throw new BusinessValidationException("NexID activation temporarily unavailable - please retry");
+                }
+            }
+
+            NexIdVerifyResponse standard = parsed.qrToken()
+                    ? nexIdClient.verify(parsed.raw(), "STANDARD", deviceHash)
+                    : nexIdClient.verifyManual(parsed.code(), "STANDARD", deviceHash, idemKey + ":vstd");
+
+            boolean consumedNow = false;
+            if (standard != null && standard.accepted()) {
+                try {
+                    NexIdLifecycleResult consumed = nexIdClient.consume(
+                            ref, standard.receipt(), idemKey + ":consume");
+                    consumedNow = consumed != null && "CONSUMED".equalsIgnoreCase(consumed.status());
+                } catch (NexIdException e) {
+                    if (e.isClientError()) {
+                        if (alreadyConsumedAtNexId(ref)) {
+                            consumedNow = true;
+                        } else {
+                            throw new BusinessValidationException("Credential consumption failed");
+                        }
+                    }
+                }
+            } else if (alreadyConsumedAtNexId(ref)) {
+                consumedNow = true;
+            }
+
+            String publicCode = parsed.qrToken() ? allocateUniquePublicCode() : parsed.code();
+            Instant now = Instant.now();
+            var stock = PackageCredentialStockEntity.builder()
+                    .id(stockId)
+                    .publicCode(publicCode)
+                    .publicCodeHash(crypto.sha256Hex(publicCode))
+                    .credentialHash(parsed.hash())
+                    .quickCodeHash(parsed.qrToken() ? null : parsed.hash())
+                    .nexidRef(ref)
+                    .encryptedToken(crypto.isEncryptionConfigured() ? crypto.encrypt(parsed.raw()) : null)
+                    .encryptedQuickCode(!parsed.qrToken() && crypto.isEncryptionConfigured() ? crypto.encrypt(parsed.code()) : null)
+                    .status(consumedNow ? CredentialStockStatus.CONSUMED : CredentialStockStatus.BINDING)
+                    .packageId(input.packageId())
+                    .boundBy(actorId)
+                    .boundAt(now)
+                    .consumedAt(consumedNow ? now : null)
+                    .createdAt(now)
+                    .updatedAt(now)
+                    .build();
+            stockRepo.saveAndFlush(stock);
+
+            saveScanEvent(stock, actorId, input.source(), deviceHash, ipHash,
+                    input.latitude(), input.longitude(), false);
+
+            var pkgOpt = packageRepo.findById(input.packageId());
+            pkgOpt.ifPresent(pkg -> {
+                pkg.setTrackingCode(publicCode);
+                packageRepo.save(pkg);
+            });
+
+            if (consumedNow) {
+                markConsumedLocally(ref);
+                return toResult(stock, false);
+            }
+            return pending(stock, idemKey, "consume_incomplete");
+        } catch (BusinessValidationException e) {
+            throw e;
+        } catch (NexIdException e) {
+            log.warn("Live NexID verification failed: status={}, code={}", e.statusCode(), e.errorCode());
+            if (e.isClientError()) {
+                throw new BusinessValidationException("Credential verification failed - please check credential and try again");
+            }
+            throw new BusinessValidationException("NexID service temporarily unavailable - please retry");
+        }
+    }
+
+    private String allocateUniquePublicCode() {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            String candidate = crypto.generatePublicCode();
+            if (stockRepo.findByPublicCodeHash(crypto.sha256Hex(candidate)).isEmpty()) {
+                return candidate;
+            }
+        }
+        throw new BusinessValidationException("Could not allocate a unique tracking code");
+    }
+
     private ParsedCredential parseCredential(String rawValue) {
+        if (rawValue == null || rawValue.isBlank()) {
+            throw new BusinessValidationException("Credential is required");
+        }
         String raw = rawValue.trim();
-        if (raw.startsWith("TWESE_CODE:")) {
+        if (raw.regionMatches(true, 0, "TWESE_CODE:", 0, "TWESE_CODE:".length())) {
             raw = raw.substring("TWESE_CODE:".length()).trim();
         }
         boolean qrToken = raw.regionMatches(true, 0, "CRD1.", 0, 5);
         if (qrToken) {
-            return new ParsedCredential(true, crypto.sha256Hex(raw));
+            return new ParsedCredential(true, raw, null, crypto.sha256Hex(raw));
         }
         String code = crypto.normalizePublicCode(raw);
-        if (!code.matches("[0-9A-HJKMNP-TV-Z]{6}")) {
-            throw new BusinessValidationException("Invalid credential format - expected 6-character public code");
+        if (!code.matches("[0-9A-Z]{6,12}")) {
+            throw new BusinessValidationException("Invalid credential format - expected 6 to 12 character credential code");
         }
-        return new ParsedCredential(false, crypto.sha256Hex(code));
+        return new ParsedCredential(false, raw, code, crypto.sha256Hex(code));
     }
 
-    private record ParsedCredential(boolean qrToken, String hash) {
+    private record ParsedCredential(boolean qrToken, String raw, String code, String hash) {
     }
 
     private boolean alreadyConsumedAtNexId(String ref) {
@@ -418,7 +574,8 @@ public class PackageCredentialBindingService {
     }
 
     private static String logicalIdempotencyKey(UUID stockId, String clientKey) {
-        String raw = stockId + ":" + clientKey.trim().toLowerCase(Locale.ROOT);
+        String safeKey = (clientKey == null || clientKey.isBlank()) ? stockId.toString() : clientKey.trim();
+        String raw = stockId + ":" + safeKey.toLowerCase(Locale.ROOT);
         return raw.length() <= 160 ? raw : raw.substring(0, 160);
     }
 

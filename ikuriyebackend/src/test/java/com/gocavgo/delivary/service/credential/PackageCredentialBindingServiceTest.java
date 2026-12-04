@@ -192,6 +192,45 @@ class PackageCredentialBindingServiceTest {
         verifyNoInteractions(nexIdClient);
     }
 
+    @Test
+    void bindsLiveSevenCharQuickCodeViaNexIdAndRejectsAlreadyUsed() {
+        String quickCode = "JTWPE0R";
+        String liveRef = "ref-live-7";
+        PackageEntity pkg = mock(PackageEntity.class);
+        when(packageRepo.findById(packageId)).thenReturn(Optional.of(pkg));
+        when(nexIdClient.isEnabled()).thenReturn(true);
+        when(stockRepo.findByPublicCodeHashForUpdate(crypto.sha256Hex(quickCode))).thenReturn(Optional.empty());
+        when(stockRepo.findByNexidRef(liveRef)).thenReturn(Optional.empty());
+        when(nexIdClient.verifyManual(eq(quickCode), eq("ACTIVATE"), eq(null), anyString()))
+                .thenReturn(new NexIdVerifyResponse(false, true, "AVAILABLE", Instant.now(), "LIVE", null,
+                        liveRef, "act-rcpt", Instant.now().plusSeconds(180), null));
+        when(nexIdClient.activate(eq(liveRef), eq("act-rcpt"), anyString()))
+                .thenReturn(new NexIdLifecycleResult("ACTIVATED", liveRef, null, 2));
+        when(nexIdClient.verifyManual(eq(quickCode), eq("STANDARD"), eq(null), anyString()))
+                .thenReturn(new NexIdVerifyResponse(true, false, "ACTIVATED", Instant.now(), "LIVE", null,
+                        liveRef, "con-rcpt", Instant.now().plusSeconds(180), null));
+        when(nexIdClient.consume(eq(liveRef), eq("con-rcpt"), anyString()))
+                .thenReturn(new NexIdLifecycleResult("CONSUMED", liveRef, null, 3));
+
+        var result = service.bind(ACTOR_ID, Role.WORKER, new BindPackageCredentialInput(
+                packageId, quickCode, CredentialScanSource.MANUAL, null, null, null, "live-1"));
+
+        assertEquals(quickCode, result.publicCode());
+        assertEquals(CredentialStockStatus.CONSUMED, result.status());
+        assertFalse(result.consumptionPending());
+        verify(pkg).setTrackingCode(quickCode);
+        verify(stockRepo).saveAndFlush(any(PackageCredentialStockEntity.class));
+
+        // Second package with an already-CONSUMED quick code at NexID must be rejected
+        UUID secondPkg = UUID.randomUUID();
+        when(nexIdClient.verifyManual(eq("0AWCGYW"), eq("ACTIVATE"), eq(null), anyString()))
+                .thenReturn(new NexIdVerifyResponse(false, false, "CONSUMED", Instant.now(), "LIVE", null,
+                        "ref-used", null, null, "NOT_ACCEPTED"));
+        var ex = assertThrows(BusinessValidationException.class, () -> service.bind(ACTOR_ID, Role.WORKER,
+                new BindPackageCredentialInput(secondPkg, "0AWCGYW", CredentialScanSource.MANUAL, null, null, null, "live-2")));
+        assertEquals("Credential has already been used", ex.getMessage());
+    }
+
     private void stubStockLookup(PackageCredentialStockEntity stock) {
         when(stockRepo.findByCredentialHashForUpdate(crypto.sha256Hex(TOKEN)))
                 .thenReturn(Optional.of(stock));

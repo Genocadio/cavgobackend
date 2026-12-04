@@ -160,6 +160,13 @@ public class PackageService {
                                                  CreatePackageInput input) {
         validationService.validateCreator(creatorId, role, companyRefId);
 
+        boolean hasCredential = input.credential() != null
+                && input.credential().credential() != null
+                && !input.credential().credential().isBlank();
+        if ((role == Role.WORKER || role == Role.DRIVER) && credentialBindingService.isNexIdEnabled() && !hasCredential) {
+            throw new BusinessValidationException("A NexID sticker credential is required when a worker or driver creates a package");
+        }
+
         PackageStatus initialStatus;
         PackageEventType initialEventType;
         String initialEventDesc;
@@ -193,6 +200,28 @@ public class PackageService {
                 .updatedAt(Instant.now())
                 .build();
         packageRepo.save(pkg);
+
+        // Workers and drivers attach a NexID sticker credential at creation;
+        // binding and consumption happen atomically (a rejected credential rolls back creation).
+        if ((role == Role.WORKER || role == Role.DRIVER) && hasCredential) {
+            var cred = input.credential();
+            var bindInput = new BindPackageCredentialInput(
+                    pkg.getId(),
+                    cred.credential(),
+                    cred.source(),
+                    cred.deviceId(),
+                    cred.latitude(),
+                    cred.longitude(),
+                    cred.idempotencyKey() != null && !cred.idempotencyKey().isBlank()
+                            ? cred.idempotencyKey()
+                            : (input.idempotencyKey() != null && !input.idempotencyKey().isBlank()
+                                    ? input.idempotencyKey()
+                                    : pkg.getId().toString())
+            );
+            var bindResult = credentialBindingService.bind(creatorId, role, bindInput);
+            pkg.setTrackingCode(bindResult.publicCode());
+            packageRepo.save(pkg);
+        }
 
         // Only WORKER and DRIVER become the first custodian — CUSTOMER is not a custodian
         if (role == Role.WORKER) {
@@ -264,9 +293,12 @@ public class PackageService {
         // Notify: package created
         noticeService.notifyPackageEvent(pkg, NoticeEventMapper.fromPackageStatus(pkg.getStatus()), creatorId, null);
         if (input.destination() != null && input.destination().officeLocationId() != null) {
+            String pkgLabel = pkg.getTrackingCode() != null
+                    ? pkg.getTrackingCode()
+                    : pkg.getId().toString().substring(0, 8);
             noticeService.notifyOfficePackageEvent(pkg, NoticeEventType.PACKAGE_OFFICE_UPDATE, creatorId,
                     input.destination().officeLocationId(), "Incoming package for your office",
-                    String.format("Package %s is addressed to your office for intake.", pkg.getTrackingCode()));
+                    String.format("Package %s is addressed to your office for intake.", pkgLabel));
         }
 
         var response = new PackageCreationResponse(toResponse(pkg), transferResponse);
@@ -715,7 +747,12 @@ public class PackageService {
                     credentialInput.latitude(),
                     credentialInput.longitude(),
                     credentialInput.idempotencyKey());
-            credentialBindingService.bind(actorId, actorRole, bindInput);
+            var bindResult = credentialBindingService.bind(actorId, actorRole, bindInput);
+            for (var acceptedPkg : acceptedPackages) {
+                if (acceptedPkg.getId().equals(bindPackageId)) {
+                    acceptedPkg.setTrackingCode(bindResult.publicCode());
+                }
+            }
         }
 
         // Complete the transfer

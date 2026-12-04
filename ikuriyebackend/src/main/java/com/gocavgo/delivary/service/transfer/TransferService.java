@@ -296,7 +296,7 @@ public class TransferService {
                                 java.util.function.Function.identity(), (first, second) -> first));
                 for (var tp : packages) {
                     var pkg = packagesById.get(tp.getPackageId());
-                    var trackingCode = pkg == null ? "" : pkg.getTrackingCode();
+                    var trackingCode = (pkg == null || pkg.getTrackingCode() == null) ? "" : pkg.getTrackingCode();
                     AfterCommitActions.run(() -> offerClaimedPublisher.publish(new OfferClaimedEvent(
                             tp.getPackageId(),
                             trackingCode,

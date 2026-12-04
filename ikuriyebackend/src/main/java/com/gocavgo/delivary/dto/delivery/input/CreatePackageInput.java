@@ -19,8 +19,24 @@ public record CreatePackageInput(
         DetailInput details,
         TransferRuleType transferRuleType,
         UUID transferMatchCompanyId,
-        Long transferMatchUserId
+        Long transferMatchUserId,
+        AcceptTransferCredentialInput credential
 ) {
+    public CreatePackageInput(
+            String idempotencyKey,
+            DeliveryType deliveryType,
+            PersonInput sender,
+            PersonInput receiver,
+            LocationInput origin,
+            LocationInput destination,
+            DetailInput details,
+            TransferRuleType transferRuleType,
+            UUID transferMatchCompanyId,
+            Long transferMatchUserId
+    ) {
+        this(idempotencyKey, deliveryType, sender, receiver, origin, destination, details, transferRuleType, transferMatchCompanyId, transferMatchUserId, null);
+    }
+
     public CreatePackageInput(
             DeliveryType deliveryType,
             PersonInput sender,
@@ -32,7 +48,7 @@ public record CreatePackageInput(
             UUID transferMatchCompanyId,
             Long transferMatchUserId
     ) {
-        this(null, deliveryType, sender, receiver, origin, destination, details, transferRuleType, transferMatchCompanyId, transferMatchUserId);
+        this(null, deliveryType, sender, receiver, origin, destination, details, transferRuleType, transferMatchCompanyId, transferMatchUserId, null);
     }
     public record PersonInput(
             PersonRole role,
