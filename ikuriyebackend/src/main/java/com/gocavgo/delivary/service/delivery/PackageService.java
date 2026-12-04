@@ -150,6 +150,27 @@ public class PackageService {
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    static boolean areSamePhoneNumbers(String rawA, String rawB) {
+        String a = normalizePhoneDigits(rawA);
+        String b = normalizePhoneDigits(rawB);
+        if (a.isEmpty() || b.isEmpty()) return false;
+        if (a.equals(b)) return true;
+        // Handle one number with country code (+250788123456) and one local (0788123456 -> 788123456)
+        if (a.length() <= 9 && b.length() > 9 && b.endsWith(a)) return true;
+        if (b.length() <= 9 && a.length() > 9 && a.endsWith(b)) return true;
+        return false;
+    }
+
+    private static String normalizePhoneDigits(String raw) {
+        if (raw == null) return "";
+        String digits = raw.replaceAll("[^0-9]", "");
+        if (digits.startsWith("00")) digits = digits.substring(2);
+        while (digits.startsWith("0") && digits.length() > 1) {
+            digits = digits.substring(1);
+        }
+        return digits;
+    }
+
     @Transactional
     public PackageCreationResponse createPackage(Long creatorId, Role role, UUID companyId, CreatePackageInput input) {
         return createPackage(creatorId, role, companyId, null, input);
@@ -159,6 +180,11 @@ public class PackageService {
     public PackageCreationResponse createPackage(Long creatorId, Role role, UUID companyId, Long companyRefId,
                                                  CreatePackageInput input) {
         validationService.validateCreator(creatorId, role, companyRefId);
+
+        if (input.sender() != null && input.receiver() != null
+                && areSamePhoneNumbers(input.sender().phone(), input.receiver().phone())) {
+            throw new BusinessValidationException("Sender and receiver cannot have the same phone number");
+        }
 
         boolean hasCredential = input.credential() != null
                 && input.credential().credential() != null
