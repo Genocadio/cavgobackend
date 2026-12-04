@@ -14,13 +14,15 @@ public interface UserJpaRepository extends JpaRepository<UserEntity, Long> {
     @Query("SELECT u FROM UserEntity u WHERE " +
            "(:query IS NULL OR LOWER(u.firstName) LIKE LOWER(CONCAT('%', :query, '%')) OR " +
            "LOWER(u.lastName) LIKE LOWER(CONCAT('%', :query, '%')) OR " +
-           "LOWER(u.username) LIKE LOWER(CONCAT('%', :query, '%')))")
+           "LOWER(u.username) LIKE LOWER(CONCAT('%', :query, '%')) OR " +
+           "(u.phone IS NOT NULL AND REPLACE(REPLACE(REPLACE(u.phone, ' ', ''), '-', ''), '+', '') LIKE CONCAT('%', REPLACE(REPLACE(REPLACE(:query, ' ', ''), '-', ''), '+', ''), '%')))")
     List<UserEntity> searchUsers(@Param("query") String query);
 
     @Query("SELECT u FROM UserEntity u WHERE u.id IN :userIds AND " +
            "(:query IS NULL OR LOWER(u.firstName) LIKE LOWER(CONCAT('%', :query, '%')) OR " +
            "LOWER(u.lastName) LIKE LOWER(CONCAT('%', :query, '%')) OR " +
-           "LOWER(u.username) LIKE LOWER(CONCAT('%', :query, '%')))")
+           "LOWER(u.username) LIKE LOWER(CONCAT('%', :query, '%')) OR " +
+           "(u.phone IS NOT NULL AND REPLACE(REPLACE(REPLACE(u.phone, ' ', ''), '-', ''), '+', '') LIKE CONCAT('%', REPLACE(REPLACE(REPLACE(:query, ' ', ''), '-', ''), '+', ''), '%')))")
     List<UserEntity> searchUsersByIds(@Param("userIds") List<Long> userIds,
                                        @Param("query") String query);
 

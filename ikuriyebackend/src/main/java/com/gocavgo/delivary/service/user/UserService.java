@@ -213,9 +213,22 @@ public class UserService {
             if (userIds.isEmpty()) {
                 return List.of();
             }
-            users = userRepository.searchUsersByIds(new ArrayList<>(userIds), query);
+            var idList = new ArrayList<>(userIds);
+            users = userRepository.searchUsersByIds(idList, query);
+            if (users.isEmpty()) {
+                String altPhone = alternateLocalRwandaPhone(query);
+                if (altPhone != null) {
+                    users = userRepository.searchUsersByIds(idList, altPhone);
+                }
+            }
         } else {
             users = userRepository.searchUsers(query);
+            if (users.isEmpty()) {
+                String altPhone = alternateLocalRwandaPhone(query);
+                if (altPhone != null) {
+                    users = userRepository.searchUsers(altPhone);
+                }
+            }
         }
         // Resolve role from Nexxauth for each user, then filter by the requested role.
         // This ensures callers (e.g. driver picker) only see users of the requested type.
@@ -602,5 +615,19 @@ public class UserService {
                     userId, e.getMessage());
             return Role.CUSTOMER;
         }
+    }
+
+    private static String alternateLocalRwandaPhone(String query) {
+        if (query == null || query.isBlank()) {
+            return null;
+        }
+        String digits = query.replaceAll("[^0-9]", "");
+        if (digits.length() == 12 && digits.startsWith("250")) {
+            return "0" + digits.substring(3);
+        }
+        if (digits.length() == 10 && digits.startsWith("0")) {
+            return "250" + digits.substring(1);
+        }
+        return null;
     }
 }
