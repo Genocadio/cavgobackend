@@ -223,7 +223,6 @@ public class OfficeClaimFlowService {
             packages.add(claimed);
 
             var claim = claimRepo.save(OfficeClaimEntity.builder()
-                    .id(UUID.randomUUID())
                     .packageId(packageId)
                     .driverId(driverId)
                     .claimedBy(workerId)
