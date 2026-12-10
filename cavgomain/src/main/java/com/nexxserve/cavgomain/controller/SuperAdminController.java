@@ -63,6 +63,23 @@ public class SuperAdminController {
         return companyService.updateCompanyStatus(id, status);
     }
 
+    /** Lists the organisation users that hold the global super admin role. */
+    @GetMapping("/super-admins")
+    public List<Map<String, Object>> listSuperAdmins() {
+        return nexxauthClient.listUsers().stream()
+                .filter(user -> user.roles() != null && user.roles().stream()
+                        .anyMatch(role -> role != null && "super_admin".equalsIgnoreCase(role.trim())))
+                .map(user -> Map.<String, Object>of(
+                        "userId", user.id(),
+                        "firstName", user.firstName() == null ? "" : user.firstName(),
+                        "lastName", user.lastName() == null ? "" : user.lastName(),
+                        "email", user.email() == null ? "" : user.email(),
+                        "phone", user.phone() == null ? "" : user.phone(),
+                        "enabled", user.enabled()
+                ))
+                .toList();
+    }
+
     @GetMapping("/admin-access-requests")
     public List<CompanyAdminAccessRequestResponseDto> listPendingAdminAccessRequests() {
         return adminAccessRequestService.getAllPendingRequests();

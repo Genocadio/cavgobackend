@@ -72,6 +72,15 @@ public class NexxauthClient {
     }
 
     /**
+     * Lists the organisation's users. Used to show the current super
+     * administrators so one can be removed without knowing their id.
+     */
+    public List<OrgUser> listUsers() {
+        var json = request("GET", orgBaseUrl + "/users", null);
+        return parseUsers(json);
+    }
+
+    /**
      * Replaces a user's organisation roles in Nexxauth. Nexxauth's PATCH
      * endpoint accepts numeric {@code roleIds}, not role names; an unknown
      * field is silently ignored, which left stale roles in place. Resolve the
@@ -183,26 +192,46 @@ public class NexxauthClient {
 
     private OrgUser parseUser(String json) {
         try {
-            JsonNode node = objectMapper.readTree(json);
-            var roles = new ArrayList<String>();
-            node.path("roles").forEach(r -> roles.add(r.asText()));
-            var authTypes = new ArrayList<String>();
-            node.path("authTypes").forEach(r -> authTypes.add(r.asText()));
-            return new OrgUser(
-                    node.path("id").asLong(),
-                    text(node, "firstName"),
-                    text(node, "lastName"),
-                    text(node, "email"),
-                    text(node, "phone"),
-                    text(node, "username"),
-                    node.path("enabled").asBoolean(true),
-                    roles,
-                    authTypes
-            );
+            return parseUserNode(objectMapper.readTree(json));
         } catch (Exception e) {
             log.error("Failed to parse Nexxauth user response: {}", e.getMessage());
             throw new NexxauthApiException(0, "Failed to parse Nexxauth user response");
         }
+    }
+
+    private List<OrgUser> parseUsers(String json) {
+        try {
+            var users = new ArrayList<OrgUser>();
+            var root = objectMapper.readTree(json);
+            var nodes = root.isArray() ? root : root.path("content");
+            if (nodes.isArray()) {
+                for (JsonNode node : nodes) {
+                    users.add(parseUserNode(node));
+                }
+            }
+            return users;
+        } catch (Exception e) {
+            log.error("Failed to parse Nexxauth users response: {}", e.getMessage());
+            throw new NexxauthApiException(0, "Failed to parse Nexxauth users response");
+        }
+    }
+
+    private static OrgUser parseUserNode(JsonNode node) {
+        var roles = new ArrayList<String>();
+        node.path("roles").forEach(r -> roles.add(r.asText()));
+        var authTypes = new ArrayList<String>();
+        node.path("authTypes").forEach(r -> authTypes.add(r.asText()));
+        return new OrgUser(
+                node.path("id").asLong(),
+                text(node, "firstName"),
+                text(node, "lastName"),
+                text(node, "email"),
+                text(node, "phone"),
+                text(node, "username"),
+                node.path("enabled").asBoolean(true),
+                roles,
+                authTypes
+        );
     }
 
     private static String text(JsonNode node, String field) {
