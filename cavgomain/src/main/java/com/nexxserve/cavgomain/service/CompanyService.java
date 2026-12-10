@@ -53,8 +53,17 @@ public class CompanyService {
         existingCompany.setPhone(company.getPhone());
         existingCompany.setAddress(company.getAddress());
         existingCompany.setCity(company.getCity());
-        existingCompany.setStatus(company.getStatus());
+        if (company.getStatus() != null) {
+            existingCompany.setStatus(company.getStatus());
+        }
         return CompanyResponseDto.fromEntity(companyRepository.save(existingCompany));
+    }
+
+    public CompanyResponseDto updateCompanyStatus(Long id, CompanyStatus status) {
+        Company company = companyRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Company not found with id: " + id));
+        company.setStatus(status);
+        return CompanyResponseDto.fromEntity(companyRepository.save(company));
     }
 
     @Transactional(readOnly = true)

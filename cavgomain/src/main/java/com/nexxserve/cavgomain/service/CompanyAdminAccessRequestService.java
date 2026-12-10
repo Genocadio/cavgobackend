@@ -69,17 +69,38 @@ public class CompanyAdminAccessRequestService {
                 .toList();
     }
 
+    @Transactional(readOnly = true)
+    public List<CompanyAdminAccessRequestResponseDto> getAllPendingRequests() {
+        return requestRepository.findByStatusOrderByCreatedAtDesc(CompanyAdminAccessRequestStatus.PENDING)
+                .stream()
+                .map(CompanyAdminAccessRequestResponseDto::fromEntity)
+                .toList();
+    }
+
     public CompanyAdminAccessRequestResponseDto approve(Long companyId, Long requestId, Long approverUserId) {
         CompanyAdminAccessRequest request = requestRepository.findByIdForUpdate(requestId)
                 .orElseThrow(() -> new IllegalArgumentException("Company admin request not found"));
         ensureRequestCompany(request, companyId);
+        return approveLoadedRequest(request, approverUserId, false);
+    }
+
+    /** Global super-admin approval: not scoped to a company admin membership and may self-approve. */
+    public CompanyAdminAccessRequestResponseDto approveById(Long requestId, Long approverUserId) {
+        CompanyAdminAccessRequest request = requestRepository.findByIdForUpdate(requestId)
+                .orElseThrow(() -> new IllegalArgumentException("Company admin request not found"));
+        return approveLoadedRequest(request, approverUserId, true);
+    }
+
+    private CompanyAdminAccessRequestResponseDto approveLoadedRequest(
+            CompanyAdminAccessRequest request, Long approverUserId, boolean superAdmin) {
+        Long companyId = request.getCompany() == null ? null : request.getCompany().getId();
         if (request.getStatus() == CompanyAdminAccessRequestStatus.APPROVED) {
             return CompanyAdminAccessRequestResponseDto.fromEntity(request);
         }
         if (request.getStatus() != CompanyAdminAccessRequestStatus.PENDING) {
             throw new IllegalArgumentException("Company admin request is not pending");
         }
-        if (approverUserId == null || approverUserId.equals(request.getNexxauthUserId())) {
+        if (!superAdmin && (approverUserId == null || approverUserId.equals(request.getNexxauthUserId()))) {
             throw new IllegalArgumentException("You cannot approve your own company admin request");
         }
 
@@ -95,7 +116,7 @@ public class CompanyAdminAccessRequestService {
         if (!identity.enabled()) {
             throw new IllegalArgumentException("The requesting Nexxauth account is disabled");
         }
-        nexxauthClient.updateUserRoles(request.getNexxauthUserId(), List.of("admin"));
+        nexxauthClient.updateUserRoles(request.getNexxauthUserId(), mergeAdminRole(identity.roles()));
 
         user.setFirstName(identity.firstName() != null ? identity.firstName() : request.getFirstName());
         user.setLastName(identity.lastName() != null ? identity.lastName() : request.getLastName());
@@ -117,13 +138,25 @@ public class CompanyAdminAccessRequestService {
         CompanyAdminAccessRequest request = requestRepository.findByIdForUpdate(requestId)
                 .orElseThrow(() -> new IllegalArgumentException("Company admin request not found"));
         ensureRequestCompany(request, companyId);
+        return rejectLoadedRequest(request, reviewerUserId, reason, false);
+    }
+
+    /** Global super-admin rejection: not scoped to a company admin membership and may self-reject. */
+    public CompanyAdminAccessRequestResponseDto rejectById(Long requestId, Long reviewerUserId, String reason) {
+        CompanyAdminAccessRequest request = requestRepository.findByIdForUpdate(requestId)
+                .orElseThrow(() -> new IllegalArgumentException("Company admin request not found"));
+        return rejectLoadedRequest(request, reviewerUserId, reason, true);
+    }
+
+    private CompanyAdminAccessRequestResponseDto rejectLoadedRequest(
+            CompanyAdminAccessRequest request, Long reviewerUserId, String reason, boolean superAdmin) {
         if (request.getStatus() == CompanyAdminAccessRequestStatus.REJECTED) {
             return CompanyAdminAccessRequestResponseDto.fromEntity(request);
         }
         if (request.getStatus() != CompanyAdminAccessRequestStatus.PENDING) {
             throw new IllegalArgumentException("Company admin request is not pending");
         }
-        if (reviewerUserId == null || reviewerUserId.equals(request.getNexxauthUserId())) {
+        if (!superAdmin && (reviewerUserId == null || reviewerUserId.equals(request.getNexxauthUserId()))) {
             throw new IllegalArgumentException("You cannot reject your own company admin request");
         }
         request.setStatus(CompanyAdminAccessRequestStatus.REJECTED);
@@ -137,6 +170,22 @@ public class CompanyAdminAccessRequestService {
         if (request.getCompany() == null || !request.getCompany().getId().equals(companyId)) {
             throw new IllegalArgumentException("Company admin request does not belong to this company");
         }
+    }
+
+    /**
+     * Approving a company-admin request must grant company ADMIN without dropping
+     * global roles such as SUPER_ADMIN.
+     */
+    private List<String> mergeAdminRole(List<String> existingRoles) {
+        java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
+        if (existingRoles != null) {
+            existingRoles.stream()
+                    .filter(role -> role != null && !role.isBlank())
+                    .map(role -> role.trim().toLowerCase(Locale.ROOT))
+                    .forEach(merged::add);
+        }
+        merged.add("admin");
+        return new java.util.ArrayList<>(merged);
     }
 
     private String normalize(String companyCode) {

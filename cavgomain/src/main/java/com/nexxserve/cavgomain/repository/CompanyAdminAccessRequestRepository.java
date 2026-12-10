@@ -19,6 +19,9 @@ public interface CompanyAdminAccessRequestRepository extends JpaRepository<Compa
     List<CompanyAdminAccessRequest> findByCompanyIdAndStatusOrderByCreatedAtDesc(
             Long companyId, com.nexxserve.cavgomain.enums.CompanyAdminAccessRequestStatus status);
 
+    List<CompanyAdminAccessRequest> findByStatusOrderByCreatedAtDesc(
+            com.nexxserve.cavgomain.enums.CompanyAdminAccessRequestStatus status);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT request FROM CompanyAdminAccessRequest request WHERE request.id = :id")
     Optional<CompanyAdminAccessRequest> findByIdForUpdate(@Param("id") Long id);
