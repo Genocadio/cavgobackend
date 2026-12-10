@@ -127,7 +127,13 @@ async function lookupCompanyId(token: string): Promise<string | null> {
     console.warn("[AUTH] Could not resolve company membership:", error);
   }
 
-  companyCache.set(token, { companyId, expiresAt: Date.now() + COMPANY_CACHE_TTL_MS });
+  // Prune expired entries. The map is keyed by raw token, so without this it
+  // would grow by one entry for every token the server has ever seen.
+  const now = Date.now();
+  for (const [cachedToken, entry] of companyCache) {
+    if (entry.expiresAt <= now) companyCache.delete(cachedToken);
+  }
+  companyCache.set(token, { companyId, expiresAt: now + COMPANY_CACHE_TTL_MS });
   return companyId;
 }
 
@@ -167,6 +173,10 @@ export async function buildAuthContext(authorizationHeader: string | undefined):
 
 function forbidden(message: string): GraphQLError {
   return new GraphQLError(message, { extensions: { code: "FORBIDDEN" } });
+}
+
+function notFound(message: string): GraphQLError {
+  return new GraphQLError(message, { extensions: { code: "NOT_FOUND" } });
 }
 
 export function requireAuth(ctx?: AuthContext): AuthContext {
@@ -223,11 +233,18 @@ export async function assertDriverAccess(ctx: AuthContext | undefined, driverId:
 /** Resource-level check: a trip inherits its company from the assigned car. */
 export async function assertTripAccess(ctx: AuthContext | undefined, tripId: string): Promise<void> {
   const auth = requireAuth(ctx);
+  const trip = await db.tripRepository.getTripById(tripId);
+  // This service holds a projection that the event and poll feeds fill in.
+  // A trip created a moment ago can be missing here until the next sync. Say
+  // "not found" so the client can retry; a scope error would look like a
+  // permission problem and is not actionable.
+  if (!trip) {
+    throw notFound(`Trip ${tripId} not found`);
+  }
   if (auth.isSuperAdmin) {
     return;
   }
-  const trip = await db.tripRepository.getTripById(tripId);
-  assertCompanyAccess(auth, trip?.carDriver?.car?.companyId);
+  assertCompanyAccess(auth, trip.carDriver?.car?.companyId);
 }
 
 /** Shared-secret guard for the internal push ingestion endpoints. */

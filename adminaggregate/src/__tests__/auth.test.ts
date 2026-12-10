@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import { test } from "node:test";
+import { GraphQLError } from "graphql";
+import * as db from "../db";
 import {
   assertCompanyAccess,
+  assertTripAccess,
   buildAuthContext,
   requireAdmin,
   type AuthContext,
@@ -94,6 +97,27 @@ test("admin-only guards accept both admin roles and reject staff", () => {
   assert.equal(requireAdmin(superAdmin).userId, "admin-1");
   assert.equal(requireAdmin(companyAdmin("company-a")).userId, "company-admin-1");
   assert.throws(() => requireAdmin(staff("company-a")), /Admin role required/);
+});
+
+test("a trip the store has not seen yet reports not found, not a scope mismatch", async () => {
+  const trips = db.tripRepository as unknown as {
+    getTripById(id: string): Promise<unknown>;
+  };
+  const original = trips.getTripById;
+  trips.getTripById = async () => null;
+  try {
+    await assert.rejects(
+      () => assertTripAccess(companyAdmin("company-a"), "trip-missing"),
+      (error: unknown) => {
+        assert.ok(error instanceof GraphQLError);
+        assert.equal(error.extensions?.code, "NOT_FOUND");
+        assert.match(error.message, /not found/i);
+        return true;
+      },
+    );
+  } finally {
+    trips.getTripById = original;
+  }
 });
 
 test("token roles map to the right admin flags", async () => {

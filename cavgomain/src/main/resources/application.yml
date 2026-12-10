@@ -51,6 +51,10 @@ server:
 
 aggregator:
   base-url: ${AGGREGATOR_BASE_URL:}
+  # Shared secret for the aggregator's internal push endpoints. Without this
+  # binding the push is sent without x-internal-api-key and adminaggregate
+  # rejects it with 401 (see AggregatorSyncService).
+  internal-api-key: ${AGGREGATOR_INTERNAL_API_KEY:}
 
 # Ikuriye — internal push target for worker office assignments. When a WORKER
 # (non-driver company user) is assigned/changed offices, cavgomain fires a

@@ -38,3 +38,6 @@ server:
 
 aggregator:
   base-url: ${AGGREGATOR_BASE_URL:}
+  # Must be bound here too: the docker profile replaces application.yml for
+  # this section, and without it the push sync is sent with no internal key.
+  internal-api-key: ${AGGREGATOR_INTERNAL_API_KEY:}
