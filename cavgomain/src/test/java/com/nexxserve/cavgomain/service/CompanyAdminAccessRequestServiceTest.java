@@ -97,12 +97,13 @@ class CompanyAdminAccessRequestServiceTest {
         when(requestRepository.findByIdForUpdate(3L)).thenReturn(Optional.of(request));
         when(companyUserRepository.findById(42L)).thenReturn(Optional.empty());
         when(nexxauthClient.getUser(42L)).thenReturn(new NexxauthClient.OrgUser(
-                42L, "Ava", "Moyo", "ava@example.com", "0770000000", "ava", true, java.util.List.of("customer"), java.util.List.of()));
+                42L, "Ava", "Moyo", "ava@example.com", "0770000000", "ava", true, java.util.List.of("customer", "super_admin"), java.util.List.of()));
         when(requestRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
 
         service.approve(7L, 3L, 10L);
 
-        verify(nexxauthClient).updateUserRoles(42L, java.util.List.of("admin"));
+        // Grants company admin without dropping existing global roles (e.g. SUPER_ADMIN).
+        verify(nexxauthClient).updateUserRoles(42L, java.util.List.of("customer", "super_admin", "admin"));
         verify(companyUserRepository).save(argThat(user ->
                 user.getId().equals(42L)
                         && user.getCompany().getId().equals(7L)
