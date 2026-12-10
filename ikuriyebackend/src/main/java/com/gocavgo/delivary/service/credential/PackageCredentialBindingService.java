@@ -30,6 +30,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
@@ -270,28 +272,70 @@ public class PackageCredentialBindingService {
     }
 
     /**
-     * Resolves a scanned NexID QR payload (CRD1.*) or 6-char public tag code
-     * to its bound package id. After consumption, all lookups stay local to Cavgo
-     * (never hitting NexID) and only BINDING/CONSUMED stock is returned.
+     * Normalizes scanned QR payloads, `TWESE_CODE:` strings, or `/track/<code>`
+     * share URLs while preserving case-sensitive `CRD1.*` NexID tokens.
      */
-    @Transactional(readOnly = true)
-    public Optional<UUID> resolveBoundPackageId(String rawValue) {
-        if (rawValue == null || rawValue.isBlank()) return Optional.empty();
+    public static String extractCredentialOrCode(String rawValue) {
+        if (rawValue == null) return "";
         String raw = rawValue.trim();
         if (raw.regionMatches(true, 0, "TWESE_CODE:", 0, "TWESE_CODE:".length())) {
             raw = raw.substring("TWESE_CODE:".length()).trim();
         }
+        if (raw.regionMatches(true, 0, "CRD1.", 0, 5)) {
+            return raw;
+        }
+        int trackIdx = raw.toLowerCase(Locale.ROOT).indexOf("/track/");
+        if (trackIdx >= 0) {
+            String tail = raw.substring(trackIdx + "/track/".length());
+            int qIdx = tail.indexOf('?');
+            if (qIdx >= 0) tail = tail.substring(0, qIdx);
+            int hashIdx = tail.indexOf('#');
+            if (hashIdx >= 0) tail = tail.substring(0, hashIdx);
+            while (tail.endsWith("/")) {
+                tail = tail.substring(0, tail.length() - 1);
+            }
+            if (!tail.isBlank()) {
+                try {
+                    return URLDecoder.decode(tail.trim(), StandardCharsets.UTF_8);
+                } catch (Exception ignored) {
+                    return tail.trim();
+                }
+            }
+        }
+        return raw;
+    }
+
+    /**
+     * Resolves a scanned NexID QR payload (CRD1.*) or 6-12 char public tag code
+     * (or tracking URL) to its bound package id. Checks local Cavgo stock hashes
+     * first, and falls back to read-only NexID ref resolution when a sticker was
+     * originally bound via its alternate representation (quick code vs QR token).
+     */
+    @Transactional(readOnly = true)
+    public Optional<UUID> resolveBoundPackageId(String rawValue) {
+        String raw = extractCredentialOrCode(rawValue);
         if (raw.isEmpty()) return Optional.empty();
 
         Optional<PackageCredentialStockEntity> stockOpt;
         if (raw.regionMatches(true, 0, "CRD1.", 0, 5)) {
             stockOpt = stockRepo.findByCredentialHash(crypto.sha256Hex(raw));
+            if (stockOpt.isEmpty() && nexIdClient.isEnabled()) {
+                try {
+                    NexIdVerifyResponse verify = nexIdClient.verify(raw, "STANDARD", null);
+                    if (verify != null && verify.ref() != null && !verify.ref().isBlank()) {
+                        stockOpt = stockRepo.findByNexidRef(verify.ref());
+                    }
+                } catch (Exception ignored) {
+                }
+            }
         } else {
             String code = crypto.normalizePublicCode(raw);
             if (!code.matches("[0-9A-Z]{6,12}")) {
                 return Optional.empty();
             }
-            stockOpt = stockRepo.findByPublicCodeHash(crypto.sha256Hex(code));
+            String codeHash = crypto.sha256Hex(code);
+            stockOpt = stockRepo.findByPublicCodeHash(codeHash)
+                    .or(() -> stockRepo.findByCredentialHash(codeHash));
         }
         return stockOpt
                 .filter(s -> s.getPackageId() != null)
@@ -502,12 +546,9 @@ public class PackageCredentialBindingService {
     }
 
     private ParsedCredential parseCredential(String rawValue) {
-        if (rawValue == null || rawValue.isBlank()) {
+        String raw = extractCredentialOrCode(rawValue);
+        if (raw.isBlank()) {
             throw new BusinessValidationException("Credential is required");
-        }
-        String raw = rawValue.trim();
-        if (raw.regionMatches(true, 0, "TWESE_CODE:", 0, "TWESE_CODE:".length())) {
-            raw = raw.substring("TWESE_CODE:".length()).trim();
         }
         boolean qrToken = raw.regionMatches(true, 0, "CRD1.", 0, 5);
         if (qrToken) {

@@ -1676,9 +1676,11 @@ public class PackageService {
 
     @Transactional(readOnly = true)
     public PackageResponse getPackageByTrackingCode(String code) {
-        String raw = code == null ? "" : code.trim();
+        String raw = PackageCredentialBindingService.extractCredentialOrCode(code);
         var pkg = packageRepo.findByTrackingCode(raw)
-                .or(() -> packageRepo.findByTrackingCode(raw.toUpperCase(Locale.ROOT)))
+                .or(() -> raw.regionMatches(true, 0, "CRD1.", 0, 5)
+                        ? Optional.empty()
+                        : packageRepo.findByTrackingCode(raw.toUpperCase(Locale.ROOT)))
                 .or(() -> credentialBindingService.resolveBoundPackageId(raw).flatMap(packageRepo::findById))
                 .orElseThrow(() -> new BusinessValidationException(safePackageNotFoundMessage(raw)));
         return toResponse(pkg);
@@ -1691,8 +1693,9 @@ public class PackageService {
      */
     @Transactional(readOnly = true)
     public PublicTrackedPackage getPublicTracking(String code) {
-        String raw = code == null ? "" : code.trim();
-        String cleanCode = raw.toUpperCase(Locale.ROOT);
+        String raw = PackageCredentialBindingService.extractCredentialOrCode(code);
+        boolean isQrToken = raw.regionMatches(true, 0, "CRD1.", 0, 5);
+        String cleanCode = isQrToken ? raw : raw.toUpperCase(Locale.ROOT);
         var pkg = packageRepo.findByTrackingCode(cleanCode)
                 .or(() -> credentialBindingService.resolveBoundPackageId(raw).flatMap(packageRepo::findById))
                 .orElseThrow(() -> new BusinessValidationException(safePackageNotFoundMessage(cleanCode)));

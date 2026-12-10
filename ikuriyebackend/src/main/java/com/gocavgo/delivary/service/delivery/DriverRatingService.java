@@ -2,8 +2,10 @@ package com.gocavgo.delivary.service.delivery;
 
 import com.gocavgo.delivary.dto.delivery.output.DeliveryRatingResponse;
 import com.gocavgo.delivary.entity.delivery.DeliveryRatingEntity;
+import com.gocavgo.delivary.entity.delivery.PackageCustodianEntity;
 import com.gocavgo.delivary.entity.delivery.PackageEntity;
 import com.gocavgo.delivary.entity.delivery.PackageEventEntity;
+import com.gocavgo.delivary.entity.user.UserEntity;
 import com.gocavgo.delivary.enums.delivery.CustodianRole;
 import com.gocavgo.delivary.enums.delivery.PackageEventType;
 import com.gocavgo.delivary.enums.delivery.PackageStatus;
@@ -15,6 +17,7 @@ import com.gocavgo.delivary.repository.delivery.PackageCustodianJpaRepository;
 import com.gocavgo.delivary.repository.delivery.PackageEventJpaRepository;
 import com.gocavgo.delivary.repository.delivery.PackageJpaRepository;
 import com.gocavgo.delivary.repository.delivery.PackagePersonJpaRepository;
+import com.gocavgo.delivary.repository.user.UserJpaRepository;
 import com.gocavgo.delivary.util.DeliveryWindowUtil;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
@@ -24,6 +27,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 
@@ -41,6 +45,7 @@ public class DriverRatingService {
     private final PackageCustodianJpaRepository custodianRepo;
     private final PackageEventJpaRepository eventRepo;
     private final DeliveryRatingJpaRepository ratingRepo;
+    private final UserJpaRepository userRepo;
 
     @Transactional
     public DeliveryRatingResponse rateDelivery(Long clientId, UUID packageId, int score, String comment) {
@@ -91,7 +96,7 @@ public class DriverRatingService {
                 .driverId(driverId)
                 .clientId(clientId)
                 .score(score)
-                .comment(cleanComment.isBlank() ? null : cleanComment)
+                .comment(cleanComment == null || cleanComment.isBlank() ? null : cleanComment)
                 .createdAt(now)
                 .build();
         try {
@@ -134,10 +139,18 @@ public class DriverRatingService {
 
     private boolean isClientForPackage(PackageEntity pkg, Long clientId) {
         if (pkg.getCreatorId() != null && pkg.getCreatorId().equals(clientId)) return true;
-        return personRepo.findByPackageId(pkg.getId()).stream()
+        var people = personRepo.findByPackageId(pkg.getId());
+        boolean matchedById = people.stream()
                 .anyMatch(person -> person.getUserId() != null
                         && person.getUserId().equals(clientId)
                         && (person.getRole() == PersonRole.SENDER || person.getRole() == PersonRole.RECEIVER));
+        if (matchedById) return true;
+
+        String clientPhone = userRepo.findById(clientId).map(UserEntity::getPhone).orElse(null);
+        if (clientPhone == null || clientPhone.isBlank()) return false;
+        return people.stream()
+                .anyMatch(person -> (person.getRole() == PersonRole.SENDER || person.getRole() == PersonRole.RECEIVER)
+                        && PackageService.areSamePhoneNumbers(person.getPhone(), clientPhone));
     }
 
     /** The actual delivering driver, including FIXED_ROUTE office handoffs. */
@@ -146,8 +159,11 @@ public class DriverRatingService {
                 .findFirst()
                 .map(leg -> leg.getDriverId())
                 .orElseGet(() -> custodianRepo.findByPackageIdAndRole(packageId, CustodianRole.DRIVER).stream()
+                        .sorted(Comparator.comparing(
+                                PackageCustodianEntity::getAssignedAt,
+                                Comparator.nullsLast(Comparator.reverseOrder())))
                         .findFirst()
-                        .map(c -> c.getUserId())
+                        .map(PackageCustodianEntity::getUserId)
                         .orElse(null));
     }
 

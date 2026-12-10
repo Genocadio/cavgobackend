@@ -272,4 +272,47 @@ class PackageCredentialBindingServiceTest {
                 true, false, "ACTIVATED", Instant.now(), "LIVE", null,
                 REF, "consume-receipt", Instant.now().plusSeconds(180), null);
     }
+
+    @Test
+    void resolvesQrScanViaNexIdRefWhenOriginallyBoundByQuickCode() {
+        String qrToken = "CRD1.live-qr-payload";
+        String liveRef = "ref-quick-1";
+        PackageCredentialStockEntity stock = PackageCredentialStockEntity.builder()
+                .id(stockId)
+                .publicCode("0AWCGYV")
+                .publicCodeHash(crypto.sha256Hex("0AWCGYV"))
+                .credentialHash(crypto.sha256Hex("0AWCGYV"))
+                .nexidRef(liveRef)
+                .status(CredentialStockStatus.CONSUMED)
+                .packageId(packageId)
+                .build();
+
+        when(stockRepo.findByCredentialHash(crypto.sha256Hex(qrToken))).thenReturn(Optional.empty());
+        when(nexIdClient.isEnabled()).thenReturn(true);
+        when(nexIdClient.verify(qrToken, "STANDARD", null)).thenReturn(
+                new NexIdVerifyResponse(true, false, "CONSUMED", Instant.now(), "LIVE", null,
+                        liveRef, null, null, null));
+        when(stockRepo.findByNexidRef(liveRef)).thenReturn(Optional.of(stock));
+
+        var resolved = service.resolveBoundPackageId(qrToken);
+        assertEquals(Optional.of(packageId), resolved);
+    }
+
+    @Test
+    void extractsTrackingCodeFromShareUrlInResolveBoundPackageId() {
+        PackageCredentialStockEntity stock = PackageCredentialStockEntity.builder()
+                .id(stockId)
+                .publicCode(PUBLIC_CODE)
+                .publicCodeHash(crypto.sha256Hex(PUBLIC_CODE))
+                .credentialHash(crypto.sha256Hex(TOKEN))
+                .status(CredentialStockStatus.CONSUMED)
+                .packageId(packageId)
+                .build();
+
+        when(stockRepo.findByPublicCodeHash(crypto.sha256Hex(PUBLIC_CODE))).thenReturn(Optional.of(stock));
+
+        assertEquals(
+                Optional.of(packageId),
+                service.resolveBoundPackageId("https://twese.gocavgo.com/track/" + PUBLIC_CODE + "?src=qr"));
+    }
 }
