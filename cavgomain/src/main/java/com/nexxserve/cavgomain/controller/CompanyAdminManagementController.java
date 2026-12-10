@@ -4,6 +4,7 @@ import com.nexxserve.cavgomain.dto.request.CompanyAdminRoleUpdateDto;
 import com.nexxserve.cavgomain.dto.response.CompanyAccessRequestResponseDto;
 import com.nexxserve.cavgomain.dto.response.CompanyAdminAccessRequestResponseDto;
 import com.nexxserve.cavgomain.dto.response.CompanyUserResponseDto;
+import com.nexxserve.cavgomain.enums.UserStatus;
 import com.nexxserve.cavgomain.security.CompanyScopeGuard;
 import com.nexxserve.cavgomain.service.CompanyAccessRequestService;
 import com.nexxserve.cavgomain.service.CompanyAdminAccessRequestService;
@@ -15,6 +16,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 @RestController
@@ -43,6 +45,31 @@ public class CompanyAdminManagementController {
         try {
             return ResponseEntity.ok(managementService.updateRole(
                     companyId, callerId, staffId, body.getRole(), companyScopeGuard.isSuperAdmin()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
+    /** Activates or deactivates one member of this company. */
+    @PutMapping("/staff/{staffId}/status")
+    public ResponseEntity<?> updateStatus(
+            @PathVariable Long companyId,
+            @PathVariable Long staffId,
+            @RequestBody(required = false) Map<String, String> body) {
+        Long callerId = companyScopeGuard.requireCompanyAdminScope(companyId);
+        try {
+            String raw = body == null ? null : body.get("status");
+            if (raw == null || raw.isBlank()) {
+                throw new IllegalArgumentException("A status is required");
+            }
+            UserStatus status;
+            try {
+                status = UserStatus.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Status must be ACTIVE, SUSPENDED or INACTIVE");
+            }
+            return ResponseEntity.ok(managementService.updateStatus(
+                    companyId, callerId, staffId, status, companyScopeGuard.isSuperAdmin()));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
         }

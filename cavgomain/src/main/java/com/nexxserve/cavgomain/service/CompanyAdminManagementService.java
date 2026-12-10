@@ -3,6 +3,7 @@ package com.nexxserve.cavgomain.service;
 import com.nexxserve.cavgomain.dto.response.CompanyUserResponseDto;
 import com.nexxserve.cavgomain.entity.CompanyUser;
 import com.nexxserve.cavgomain.enums.CompanyUserRole;
+import com.nexxserve.cavgomain.enums.UserStatus;
 import com.nexxserve.cavgomain.messaging.EventMessagePublisher;
 import com.nexxserve.cavgomain.repository.CompanyUserRepository;
 import com.nexxserve.cavgomain.repository.VehicleAssignmentRepository;
@@ -94,6 +95,41 @@ public class CompanyAdminManagementService {
         nexxauthClient.updateUserRoles(staffId, roles);
         user.setRole(newRole);
         return CompanyUserResponseDto.fromEntity(companyUserRepository.save(user));
+    }
+
+    /**
+     * Activates or deactivates a company member. The identity provider is kept
+     * in step, so a deactivated member can no longer sign in.
+     */
+    public CompanyUserResponseDto updateStatus(
+            Long companyId, Long callerId, Long staffId, UserStatus status, boolean superuser) {
+        if (status == null) {
+            throw new IllegalArgumentException("A status is required");
+        }
+        if (status == UserStatus.PENDING_VERIFICATION) {
+            throw new IllegalArgumentException("Status must be ACTIVE, SUSPENDED or INACTIVE");
+        }
+        CompanyUser user = requireCompanyUser(companyId, staffId);
+        ensureNotSelf(callerId, staffId);
+        if (!superuser && user.getRole() == CompanyUserRole.SUPERVISOR) {
+            throw new IllegalArgumentException("A company administrator cannot change a supervisor's status");
+        }
+        if (!superuser && status != UserStatus.ACTIVE
+                && user.getRole() == CompanyUserRole.ADMIN
+                && companyUserRepository.countByCompanyIdAndRole(companyId, CompanyUserRole.ADMIN) <= 1) {
+            throw new IllegalArgumentException("A company must have at least one active administrator");
+        }
+
+        nexxauthClient.setUserEnabled(staffId, status == UserStatus.ACTIVE);
+        user.setStatus(status);
+        CompanyUser saved = companyUserRepository.save(user);
+        if (user.getRole() == CompanyUserRole.DRIVER) {
+            eventMessagePublisher.publishDriverEvent("UPDATE", Map.of(
+                    "driverId", staffId,
+                    "role", CompanyUserRole.DRIVER.name(),
+                    "status", status.name()));
+        }
+        return CompanyUserResponseDto.fromEntity(saved);
     }
 
     public void removeFromCompany(Long companyId, Long callerId, Long staffId) {
