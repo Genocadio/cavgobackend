@@ -307,9 +307,9 @@ public class PackageCredentialBindingService {
 
     /**
      * Resolves a scanned NexID QR payload (CRD1.*) or 6-12 char public tag code
-     * (or tracking URL) to its bound package id. Checks local Cavgo stock hashes
-     * first, and falls back to read-only NexID ref resolution when a sticker was
-     * originally bound via its alternate representation (quick code vs QR token).
+     * (or tracking URL) to its bound package id. After acceptance/provisioning, all
+     * lookups stay local to Cavgo (never hitting NexID) and only BINDING/CONSUMED
+     * stock is returned.
      */
     @Transactional(readOnly = true)
     public Optional<UUID> resolveBoundPackageId(String rawValue) {
@@ -319,15 +319,6 @@ public class PackageCredentialBindingService {
         Optional<PackageCredentialStockEntity> stockOpt;
         if (raw.regionMatches(true, 0, "CRD1.", 0, 5)) {
             stockOpt = stockRepo.findByCredentialHash(crypto.sha256Hex(raw));
-            if (stockOpt.isEmpty() && nexIdClient.isEnabled()) {
-                try {
-                    NexIdVerifyResponse verify = nexIdClient.verify(raw, "STANDARD", null);
-                    if (verify != null && verify.ref() != null && !verify.ref().isBlank()) {
-                        stockOpt = stockRepo.findByNexidRef(verify.ref());
-                    }
-                } catch (Exception ignored) {
-                }
-            }
         } else {
             String code = crypto.normalizePublicCode(raw);
             if (!code.matches("[0-9A-Z]{6,12}")) {

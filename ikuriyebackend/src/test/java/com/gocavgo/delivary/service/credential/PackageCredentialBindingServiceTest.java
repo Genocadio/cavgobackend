@@ -274,28 +274,25 @@ class PackageCredentialBindingServiceTest {
     }
 
     @Test
-    void resolvesQrScanViaNexIdRefWhenOriginallyBoundByQuickCode() {
+    void preImportedStockBoundByQuickCodeResolvesLocallyByQrToken() {
         String qrToken = "CRD1.live-qr-payload";
-        String liveRef = "ref-quick-1";
+        String quickCode = "0AWCGYV";
         PackageCredentialStockEntity stock = PackageCredentialStockEntity.builder()
                 .id(stockId)
-                .publicCode("0AWCGYV")
-                .publicCodeHash(crypto.sha256Hex("0AWCGYV"))
-                .credentialHash(crypto.sha256Hex("0AWCGYV"))
-                .nexidRef(liveRef)
+                .publicCode(quickCode)
+                .publicCodeHash(crypto.sha256Hex(quickCode))
+                .quickCodeHash(crypto.sha256Hex(quickCode))
+                .credentialHash(crypto.sha256Hex(qrToken))
+                .nexidRef("ref-quick-1")
                 .status(CredentialStockStatus.CONSUMED)
                 .packageId(packageId)
                 .build();
 
-        when(stockRepo.findByCredentialHash(crypto.sha256Hex(qrToken))).thenReturn(Optional.empty());
-        when(nexIdClient.isEnabled()).thenReturn(true);
-        when(nexIdClient.verify(qrToken, "STANDARD", null)).thenReturn(
-                new NexIdVerifyResponse(true, false, "CONSUMED", Instant.now(), "LIVE", null,
-                        liveRef, null, null, null));
-        when(stockRepo.findByNexidRef(liveRef)).thenReturn(Optional.of(stock));
+        when(stockRepo.findByCredentialHash(crypto.sha256Hex(qrToken))).thenReturn(Optional.of(stock));
 
         var resolved = service.resolveBoundPackageId(qrToken);
         assertEquals(Optional.of(packageId), resolved);
+        verifyNoInteractions(nexIdClient);
     }
 
     @Test

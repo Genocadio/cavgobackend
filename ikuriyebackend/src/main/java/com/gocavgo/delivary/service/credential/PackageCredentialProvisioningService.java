@@ -109,8 +109,8 @@ public class PackageCredentialProvisioningService {
             throw new BusinessValidationException("Could not allocate a unique credential code");
         }
         String normalized = crypto.normalizePublicCode(supplied).toUpperCase(Locale.ROOT);
-        if (!normalized.matches("[0-9A-HJKMNP-TV-Z]{6}")) {
-            throw new BusinessValidationException("Public credential code must be six Crockford Base32 characters");
+        if (!normalized.matches("[0-9A-Z]{6,12}")) {
+            throw new BusinessValidationException("Public credential code must be 6 to 12 alphanumeric characters");
         }
         return normalized;
     }
