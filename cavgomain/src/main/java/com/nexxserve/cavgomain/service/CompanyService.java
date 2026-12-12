@@ -3,8 +3,17 @@ package com.nexxserve.cavgomain.service;
 import com.nexxserve.cavgomain.dto.request.CompanyRequestDto;
 import com.nexxserve.cavgomain.dto.response.CompanyResponseDto;
 import com.nexxserve.cavgomain.entity.Company;
+import com.nexxserve.cavgomain.entity.Office;
+import com.nexxserve.cavgomain.entity.Vehicle;
 import com.nexxserve.cavgomain.enums.CompanyStatus;
+import com.nexxserve.cavgomain.repository.CompanyAccessRequestRepository;
+import com.nexxserve.cavgomain.repository.CompanyAdminAccessRequestRepository;
 import com.nexxserve.cavgomain.repository.CompanyRepository;
+import com.nexxserve.cavgomain.repository.CompanyUserRepository;
+import com.nexxserve.cavgomain.repository.DriverRequestRepository;
+import com.nexxserve.cavgomain.repository.OfficeRepository;
+import com.nexxserve.cavgomain.repository.VehicleLocationRepository;
+import com.nexxserve.cavgomain.repository.VehicleRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,6 +27,13 @@ import java.util.List;
 public class CompanyService {
 
     private final CompanyRepository companyRepository;
+    private final OfficeRepository officeRepository;
+    private final CompanyUserRepository companyUserRepository;
+    private final VehicleRepository vehicleRepository;
+    private final VehicleLocationRepository vehicleLocationRepository;
+    private final CompanyAccessRequestRepository companyAccessRequestRepository;
+    private final CompanyAdminAccessRequestRepository companyAdminAccessRequestRepository;
+    private final DriverRequestRepository driverRequestRepository;
 
     public CompanyResponseDto createCompany(CompanyRequestDto company) {
         if (companyRepository.existsByCompanyName(company.getCompanyName())) {
@@ -108,10 +124,42 @@ public class CompanyService {
                 .toList();
     }
 
+    /**
+     * Deletes a company and its records for good. Only a suspended company can
+     * be deleted, so a live company cannot be removed by one click.
+     */
     public void deleteCompany(Long id) {
         Company company = companyRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Company not found with id: " + id));
-        company.setStatus(CompanyStatus.INACTIVE);
-        companyRepository.save(company);
+        if (company.getStatus() != CompanyStatus.SUSPENDED) {
+            throw new IllegalArgumentException("Suspend the company first. Only a suspended company can be deleted.");
+        }
+
+        List<Office> offices = officeRepository.findByParentCompanyId(id);
+
+        deleteCompanyRecords(id);
+        for (Office office : offices) {
+            deleteCompanyRecords(office.getId());
+        }
+
+        officeRepository.deleteAll(offices);
+        companyRepository.delete(company);
+    }
+
+    /** Removes the rows that point at one company, so its row can go. */
+    private void deleteCompanyRecords(Long companyId) {
+        companyAccessRequestRepository.deleteAll(
+                companyAccessRequestRepository.findByCompanyIdOrderByCreatedAtDesc(companyId));
+        companyAdminAccessRequestRepository.deleteAll(
+                companyAdminAccessRequestRepository.findByCompanyId(companyId));
+        driverRequestRepository.deleteAll(driverRequestRepository.findByCompanyId(companyId));
+
+        for (Vehicle vehicle : vehicleRepository.findByCompanyId(companyId)) {
+            vehicleLocationRepository.deleteByVehicleId(vehicle.getId());
+            // The vehicle cascade removes its assignments and its settings.
+            vehicleRepository.delete(vehicle);
+        }
+
+        companyUserRepository.deleteAll(companyUserRepository.findByCompanyId(companyId));
     }
 }

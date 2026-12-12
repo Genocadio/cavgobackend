@@ -40,7 +40,10 @@ public class VehicleRequestDto {
     // Defaults to BOTH for backward compatibility with older clients.
     private VehicleServiceType serviceType = VehicleServiceType.PASSENGER_CARGO;
 
-    private VehicleStatus status = VehicleStatus.AVAILABLE;
+    // No default on purpose: a null status on update means "keep the current
+    // status". Status has its own endpoint. Creation falls back to AVAILABLE
+    // in toEntity().
+    private VehicleStatus status;
 
     public VehicleServiceType resolvedServiceType() {
         return serviceType != null ? serviceType : VehicleServiceType.PASSENGER_CARGO;
@@ -75,7 +78,7 @@ public class VehicleRequestDto {
         vehicle.setLicensePlate(this.licensePlate);
         vehicle.setVehicleType(this.vehicleType);
         vehicle.setServiceType(this.resolvedServiceType());
-        vehicle.setStatus(this.status);
+        vehicle.setStatus(this.status != null ? this.status : VehicleStatus.AVAILABLE);
         return vehicle;
     }
 }

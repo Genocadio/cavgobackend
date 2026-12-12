@@ -32,6 +32,10 @@ public interface VehicleLocationRepository extends JpaRepository<VehicleLocation
     @Modifying
     @Query("DELETE FROM VehicleLocation vl WHERE vl.recordedAt < :cutoffTime")
     int deleteByRecordedAtBefore(@Param("cutoffTime") LocalDateTime cutoffTime);
+
+    @Modifying
+    @Query("DELETE FROM VehicleLocation vl WHERE vl.vehicle.id = :vehicleId")
+    int deleteByVehicleId(@Param("vehicleId") Long vehicleId);
 }
 
 

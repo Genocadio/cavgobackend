@@ -64,6 +64,11 @@ spring:
                           args:
                             name: Access-Control-Allow-Origin Access-Control-Allow-Credentials
                             strategy: RETAIN_FIRST
+                      # A hung cavgomain must not hold the request open. The
+                      # client gives up at 30 s, so answer first with a 504.
+                      metadata:
+                        response-timeout: 15000
+                        connect-timeout: 5000
 
                     # General cavgotrips route - MUST come after SSE routes
                     - id: cavgotrips

@@ -63,6 +63,17 @@ public class SuperAdminController {
         return companyService.updateCompanyStatus(id, status);
     }
 
+    /** Deletes a suspended company and its records. */
+    @DeleteMapping("/companies/{id}")
+    public ResponseEntity<?> deleteCompany(@PathVariable Long id) {
+        try {
+            companyService.deleteCompany(id);
+            return ResponseEntity.noContent().build();
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
     /** Lists the organisation users that hold the global super admin role. */
     @GetMapping("/super-admins")
     public List<Map<String, Object>> listSuperAdmins() {

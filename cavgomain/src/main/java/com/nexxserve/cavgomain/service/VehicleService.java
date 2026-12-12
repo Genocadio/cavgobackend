@@ -242,7 +242,11 @@ public class VehicleService {
         vehicle.setVehicleType(updated.getVehicleType());
         vehicle.setServiceType(updated.resolvedServiceType());
         vehicle.setCapacity(updated.resolvedCapacity());
-        vehicle.setStatus(updated.getStatus());
+        // Status has its own endpoint. Only apply it here when the body carries
+        // one, so saving details can never reset a vehicle to AVAILABLE.
+        if (updated.getStatus() != null) {
+            vehicle.setStatus(updated.getStatus());
+        }
         Vehicle updatedVehicle = vehicleRepository.save(vehicle);
         eventMessagePublisher.publishVehicleEvent("UPDATE", VehicleResponseDto.fromEntity(updatedVehicle));
         return VehicleResponseDto.fromEntity(updatedVehicle);
